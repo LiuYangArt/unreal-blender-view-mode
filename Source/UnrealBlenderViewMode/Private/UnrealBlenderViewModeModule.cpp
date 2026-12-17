@@ -3,6 +3,7 @@
 #include "BlenderViewModeInputProcessor.h"
 #include "BlenderViewModeSettings.h"
 #include "Framework/Application/SlateApplication.h"
+#include "HAL/IConsoleManager.h"
 #include "Styling/AppStyle.h"
 #include "ToolMenus.h"
 #include "ToolMenuSection.h"
@@ -10,6 +11,20 @@
 #define LOCTEXT_NAMESPACE "FUnrealBlenderViewModeModule"
 
 DEFINE_LOG_CATEGORY_STATIC(LogUnrealBlenderViewMode, Log, All);
+
+static FAutoConsoleCommand GCmdBlenderViewModeSetEnabled(
+	TEXT("BlenderViewMode.SetEnabled"),
+	TEXT("Enable (1) or disable (0) Blender View Mode in the editor viewport."),
+	FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+	{
+		if (!FUnrealBlenderViewModeModule::IsAvailable())
+		{
+			return;
+		}
+		const bool bEnable = (Args.Num() == 0)
+			|| (Args[0] != TEXT("0") && !Args[0].Equals(TEXT("false"), ESearchCase::IgnoreCase));
+		FUnrealBlenderViewModeModule::Get().SetBlenderModeEnabled(bEnable);
+	}));
 
 void FUnrealBlenderViewModeModule::StartupModule()
 {
