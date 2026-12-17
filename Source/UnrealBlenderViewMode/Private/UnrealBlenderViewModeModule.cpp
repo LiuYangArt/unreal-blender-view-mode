@@ -3,6 +3,7 @@
 #include "BlenderViewModeInputProcessor.h"
 #include "BlenderViewModeSettings.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "HAL/IConsoleManager.h"
 #include "Styling/AppStyle.h"
 #include "ToolMenus.h"
@@ -165,7 +166,7 @@ void FUnrealBlenderViewModeModule::ExtendViewportToolbar(FName MenuName)
 			"• Orbit: Alt+LMB / MMB (Turntable + Auto Depth)\n"
 			"• Pan: Alt+Shift+LMB / Shift+MMB\n"
 			"• Zoom: Alt+Ctrl+LMB / Ctrl+MMB / Wheel\n"
-			"• Modal Transform: G / R / S  +  X / V(Y) / Z Axis Lock  +  Numeric Input\n"
+			"• Modal Transform: G / R / S  +  X / V(Y) / Z Axis Lock  +  B Set Snap Base / Temp Pivot  +  Numeric Input\n"
 			"• Clear Transform: Alt+G / Alt+R / Alt+S\n"
 			"(Configure keys & sensitivity in Editor Preferences → Plugins → Blender View Mode)"),
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("EditorViewport.TranslateMode")),
@@ -189,6 +190,70 @@ void FUnrealBlenderViewModeModule::ExtendViewportToolbar(FName MenuName)
 
 	HideGizmoEntry.InsertPosition = FToolMenuInsert(TEXT("UnrealBlenderViewModeToggle"), EToolMenuInsertType::After);
 	Section.AddEntry(HideGizmoEntry);
+
+	FToolMenuEntry SnapMenuEntry = FToolMenuEntry::InitComboButton(
+		TEXT("UnrealBlenderViewModeSnapMenu"),
+		FUIAction(),
+		FOnGetContent::CreateLambda([]() -> TSharedRef<SWidget>
+		{
+			FMenuBuilder MenuBuilder(/*bInShouldCloseWindowAfterMenuSelection=*/false, nullptr);
+
+			auto AddSnapToggle = [&MenuBuilder](const FText& Label, const FText& Tooltip, bool UBlenderViewModeSettings::* MemberPtr)
+			{
+				MenuBuilder.AddMenuEntry(
+					Label,
+					Tooltip,
+					FSlateIcon(),
+					FUIAction(
+						FExecuteAction::CreateLambda([MemberPtr]()
+						{
+							if (UBlenderViewModeSettings* Settings = GetMutableDefault<UBlenderViewModeSettings>())
+							{
+								Settings->*MemberPtr = !(Settings->*MemberPtr);
+								Settings->SaveConfig();
+							}
+						}),
+						FCanExecuteAction(),
+						FIsActionChecked::CreateLambda([MemberPtr]()
+						{
+							const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
+							return Settings ? (Settings->*MemberPtr) : false;
+						})),
+					NAME_None,
+					EUserInterfaceActionType::ToggleButton);
+			};
+
+			MenuBuilder.BeginSection(TEXT("SnapTargets"), LOCTEXT("SnapTargetsHeading", "Snap Targets (B Key)"));
+			AddSnapToggle(
+				LOCTEXT("SnapVertexLabel", "Vertex"),
+				LOCTEXT("SnapVertexTip", "Snap to mesh vertices / corners (StaticMesh & posed SkeletalMesh)."),
+				&UBlenderViewModeSettings::bSnapToVertex);
+			AddSnapToggle(
+				LOCTEXT("SnapEdgeLabel", "Edge"),
+				LOCTEXT("SnapEdgeTip", "Snap along real mesh edges (skips internal coplanar quad diagonals)."),
+				&UBlenderViewModeSettings::bSnapToEdge);
+			AddSnapToggle(
+				LOCTEXT("SnapEdgeCenterLabel", "Edge Center"),
+				LOCTEXT("SnapEdgeCenterTip", "Snap to midpoints of mesh edges."),
+				&UBlenderViewModeSettings::bSnapToEdgeCenter);
+			AddSnapToggle(
+				LOCTEXT("SnapFaceLabel", "Face"),
+				LOCTEXT("SnapFaceTip", "Snap anywhere onto mesh surfaces."),
+				&UBlenderViewModeSettings::bSnapToFace);
+			AddSnapToggle(
+				LOCTEXT("SnapControlRigLabel", "Control Rig Control"),
+				LOCTEXT("SnapControlRigTip", "Snap to Control Rig control centers in Animation Mode."),
+				&UBlenderViewModeSettings::bSnapToControlRig);
+			MenuBuilder.EndSection();
+
+			return MenuBuilder.MakeWidget();
+		}),
+		LOCTEXT("SnapMenuLabel", "Snap"),
+		LOCTEXT("SnapMenuTooltip", "Choose which snap elements are active when using B (Set Snap Base / Temp Pivot) during G / R / S."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("EditorViewport.LocationGridSnap")));
+
+	SnapMenuEntry.InsertPosition = FToolMenuInsert(TEXT("UnrealBlenderViewModeHideGizmo"), EToolMenuInsertType::After);
+	Section.AddEntry(SnapMenuEntry);
 }
 
 #undef LOCTEXT_NAMESPACE

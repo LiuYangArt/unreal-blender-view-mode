@@ -11,6 +11,22 @@ struct FBlenderOverlayLine
 	float Thickness = 1.5f;
 };
 
+enum class EBlenderMarkerShape : uint8
+{
+	Square,
+	Diamond,
+	Triangle
+};
+
+struct FBlenderOverlayMarker
+{
+	FVector2D LocalPos = FVector2D::ZeroVector;
+	FLinearColor Color = FLinearColor::White;
+	float Radius = 7.0f;
+	EBlenderMarkerShape Shape = EBlenderMarkerShape::Square;
+	FString Tag;
+};
+
 struct FBlenderOverlayState
 {
 	bool bVisible = false;
@@ -18,6 +34,7 @@ struct FBlenderOverlayState
 	FString SubText;
 	FLinearColor AccentColor = FLinearColor(0.95f, 0.55f, 0.15f, 1.0f);
 	TArray<FBlenderOverlayLine> GuideLines;
+	TArray<FBlenderOverlayMarker> Markers;
 	bool bHasTether = false;
 	FVector2D PivotLocalPos = FVector2D::ZeroVector;
 	FVector2D CursorLocalPos = FVector2D::ZeroVector;

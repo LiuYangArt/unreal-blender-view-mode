@@ -101,6 +101,34 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
 	FKey ClearConstraintKey = EKeys::C;
 
+	/** Key to pick a dynamic Snap Base / temporary Pivot during modal G/R/S transform (Blender Set Snap Base). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey SnapBaseKey = EKeys::B;
+
+	/** Screen-space pixel radius within which vertices, edge centers, edges, and controls snap during B-key picking and Move target snapping. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap", meta = (ClampMin = "6.0", ClampMax = "64.0"))
+	float SnapVertexPixelRadius = 24.0f;
+
+	/** Snap to mesh vertices (StaticMesh corners/vertices and SkeletalMesh skinned vertices). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
+	bool bSnapToVertex = true;
+
+	/** Snap to mesh edges (filtered to real/sharp/boundary edges, skipping coplanar quad diagonals). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
+	bool bSnapToEdge = true;
+
+	/** Snap to midpoints of mesh edges (Edge Center). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
+	bool bSnapToEdgeCenter = true;
+
+	/** Snap to mesh faces / surfaces via complex ray trace. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
+	bool bSnapToFace = true;
+
+	/** Snap to Control Rig control centers in Animation Mode. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
+	bool bSnapToControlRig = true;
+
 	/** Precision multiplier when holding Shift during modal transform. */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform", meta = (ClampMin = "0.01", ClampMax = "0.5"))
 	float PrecisionMultiplier = 0.1f;

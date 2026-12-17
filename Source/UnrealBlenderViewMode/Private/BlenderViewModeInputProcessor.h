@@ -13,6 +13,7 @@ class SBlenderViewportOverlay;
 class SEditorViewport;
 class UControlRig;
 class USceneComponent;
+class UStaticMesh;
 class FControlRigInteractionScope;
 
 enum class EBlenderNavMode : uint8
@@ -46,6 +47,17 @@ enum class EBlenderConstraintSpace : uint8
 {
 	Global,
 	Local
+};
+
+enum class EBlenderSnapKind : uint8
+{
+	None,
+	Vertex,
+	EdgeCenter,
+	Edge,
+	Control,
+	Surface,
+	Plane
 };
 
 class FBlenderViewModeInputProcessor : public IInputProcessor
@@ -123,10 +135,24 @@ private:
 	void ToggleAxisConstraint(EBlenderAxisConstraint SingleAxis, bool bPlaneLock);
 	void ClearAxisConstraint();
 	bool TryHandleNumericKey(const FKey& Key);
-	void UpdateModalTransform(const FVector2D& CursorScreenPos, bool bShiftHeld);
+	void UpdateModalTransform(const FVector2D& CursorScreenPos, bool bShiftHeld, bool bCtrlHeld);
 	void ApplyModalTransformFromState(bool bFinalCommit);
 	void ConfirmModalTransform();
 	void CancelModalTransform();
+
+	// --- Dynamic Snap Base / Temporary Pivot (B key) ---
+	void BeginPickSnapBase(const FVector2D& CursorScreenPos);
+	void UpdatePickSnapBase(const FVector2D& CursorScreenPos);
+	void ConfirmPickSnapBase(const FVector2D& CursorScreenPos);
+	void CancelPickSnapBase();
+	bool ProbeSnapPoint(
+		FEditorViewportClient* VC,
+		const FVector2D& ScreenPos,
+		bool bIgnoreDraggedTargets,
+		FVector& OutWorldPos,
+		EBlenderSnapKind& OutKind) const;
+	void RestoreTargetsToInitialPoseForPreview();
+	void RefreshPivotPixelBaseline(FEditorViewportClient* VC, const FVector2D& CursorPixelPos);
 
 	// --- Clear Transform (Alt+G/R/S) ---
 	bool ExecuteClearTransform(FEditorViewportClient* VC, EBlenderTransformMode ClearMode);
@@ -182,6 +208,19 @@ private:
 	double LastDisplayedScalar = 0.0;
 	FVector LastDisplayedVector = FVector::ZeroVector;
 
+	// Dynamic Snap Base / Temporary Pivot (B key) state
+	bool bPickingSnapBase = false;
+	bool bHasCustomSnapBase = false;
+	FVector HoverSnapBaseWorld = FVector::ZeroVector;
+	EBlenderSnapKind HoverSnapBaseKind = EBlenderSnapKind::None;
+	FVector SnapBaseWorld = FVector::ZeroVector;
+	EBlenderSnapKind SnapBaseKind = EBlenderSnapKind::None;
+
+	bool bHasActiveSnapTarget = false;
+	FVector ActiveSnapTargetWorld = FVector::ZeroVector;
+	EBlenderSnapKind ActiveSnapTargetKind = EBlenderSnapKind::None;
+	bool bCtrlSnapPaused = false;
+
 	TArray<FControlSnapshot> ControlSnapshots;
 	TArray<FActorSnapshot> ActorSnapshots;
 	TArray<FComponentSnapshot> ComponentSnapshots;
@@ -191,7 +230,18 @@ private:
 	TWeakPtr<SEditorViewport> OverlayHostViewport;
 	TSharedPtr<SBlenderViewportOverlay> OverlayWidget;
 
+	struct FCachedMeshSnapGeometry
+	{
+		TArray<FVector3f> UniqueVertices;
+		TArray<TPair<int32, int32>> SharpEdges;
+	};
+
+	const FCachedMeshSnapGeometry* GetOrBuildMeshSnapGeometry(UStaticMesh* StaticMesh) const;
+
 	// Tracked hidden gizmos (for clean restore on toggle-off / shutdown)
 	TSet<FEditorViewportClient*> HiddenGizmoViewports;
 	TSet<FEditorModeTools*> HiddenGizmoModeTools;
+
+	// Lightweight per-mesh geometry cache for instant Vertex / Edge / Edge Center snapping
+	mutable TMap<TWeakObjectPtr<UStaticMesh>, FCachedMeshSnapGeometry> MeshSnapCache;
 };

@@ -5,13 +5,16 @@
 #include "UnrealBlenderViewModeModule.h"
 
 #include "Components/SceneComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "ControlRig.h"
 #include "EditMode/ControlRigEditMode.h"
 #include "Editor.h"
 #include "EditorModeManager.h"
 #include "EditorViewportClient.h"
 #include "Engine/Selection.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/Actor.h"
 #include "Layout/WidgetPath.h"
@@ -21,7 +24,10 @@
 #include "Units/Execution/RigUnit_BeginExecution.h"
 #include "SceneView.h"
 #include "SEditorViewport.h"
+#include "Slate/SceneViewport.h"
 #include "ScopedTransaction.h"
+#include "SnappingUtils.h"
+#include "StaticMeshResources.h"
 #include "UnrealClient.h"
 #include "Widgets/SViewport.h"
 #include "Widgets/SWindow.h"
@@ -34,6 +40,73 @@ namespace BlenderViewModeInternal
 	static const FLinearColor ColorAxisY(0.32f, 0.85f, 0.35f, 0.90f);
 	static const FLinearColor ColorAxisZ(0.28f, 0.58f, 0.98f, 0.90f);
 	static const FLinearColor ColorAccentNeutral(0.95f, 0.56f, 0.16f, 1.0f);
+	static const FLinearColor ColorSnapBase(1.0f, 0.62f, 0.12f, 0.98f);
+	static const FLinearColor ColorSnapTarget(0.24f, 0.92f, 0.48f, 0.98f);
+
+	static const TCHAR* GetSnapKindLabel(EBlenderSnapKind Kind)
+	{
+		switch (Kind)
+		{
+		case EBlenderSnapKind::Vertex:     return TEXT("Vertex");
+		case EBlenderSnapKind::EdgeCenter: return TEXT("Edge Center");
+		case EBlenderSnapKind::Edge:       return TEXT("Edge");
+		case EBlenderSnapKind::Control:    return TEXT("Control");
+		case EBlenderSnapKind::Surface:    return TEXT("Face");
+		case EBlenderSnapKind::Plane:      return TEXT("Plane");
+		default:                           return TEXT("");
+		}
+	}
+
+	static const TCHAR* GetSnapKindShortTag(EBlenderSnapKind Kind)
+	{
+		switch (Kind)
+		{
+		case EBlenderSnapKind::Vertex:     return TEXT("VERT");
+		case EBlenderSnapKind::EdgeCenter: return TEXT("MID");
+		case EBlenderSnapKind::Edge:       return TEXT("EDGE");
+		case EBlenderSnapKind::Control:    return TEXT("CTRL");
+		case EBlenderSnapKind::Surface:    return TEXT("FACE");
+		default:                           return TEXT("");
+		}
+	}
+
+	static EBlenderMarkerShape GetSnapMarkerShape(EBlenderSnapKind Kind)
+	{
+		switch (Kind)
+		{
+		case EBlenderSnapKind::Vertex:
+		case EBlenderSnapKind::Control:
+			return EBlenderMarkerShape::Diamond;
+		case EBlenderSnapKind::EdgeCenter:
+			return EBlenderMarkerShape::Triangle;
+		default:
+			return EBlenderMarkerShape::Square;
+		}
+	}
+
+	static bool GetRenderSurfaceGeometry(FEditorViewportClient* VC, FGeometry& OutGeom)
+	{
+		if (!VC)
+		{
+			return false;
+		}
+		TSharedPtr<SEditorViewport> Host = VC->GetEditorViewportWidget();
+		if (!Host.IsValid())
+		{
+			return false;
+		}
+		if (TSharedPtr<FSceneViewport> SceneVP = Host->GetSceneViewport())
+		{
+			const FGeometry& Cached = SceneVP->GetCachedGeometry();
+			if (Cached.GetLocalSize().X > KINDA_SMALL_NUMBER && Cached.GetLocalSize().Y > KINDA_SMALL_NUMBER)
+			{
+				OutGeom = Cached;
+				return true;
+			}
+		}
+		OutGeom = Host->GetTickSpaceGeometry();
+		return OutGeom.GetLocalSize().X > KINDA_SMALL_NUMBER && OutGeom.GetLocalSize().Y > KINDA_SMALL_NUMBER;
+	}
 
 	static FTransform GetRigHostingWorldTransform(const UControlRig* Rig)
 	{
@@ -472,13 +545,12 @@ bool FBlenderViewModeInputProcessor::ScreenToViewportPixel(
 	{
 		return false;
 	}
-	TSharedPtr<SEditorViewport> EditorViewport = VC->GetEditorViewportWidget();
-	if (!EditorViewport.IsValid())
+	FGeometry Geom;
+	if (!BlenderViewModeInternal::GetRenderSurfaceGeometry(VC, Geom))
 	{
 		return false;
 	}
 
-	const FGeometry& Geom = EditorViewport->GetTickSpaceGeometry();
 	const FVector2D LocalSize = Geom.GetLocalSize();
 	const FIntPoint ViewportSize = VC->Viewport->GetSizeXY();
 	if (LocalSize.X <= KINDA_SMALL_NUMBER || LocalSize.Y <= KINDA_SMALL_NUMBER || ViewportSize.X <= 0 || ViewportSize.Y <= 0)
@@ -528,13 +600,12 @@ bool FBlenderViewModeInputProcessor::ProjectWorldToOverlayLocal(
 	{
 		return false;
 	}
-	TSharedPtr<SEditorViewport> EditorViewport = VC->GetEditorViewportWidget();
-	if (!EditorViewport.IsValid())
+	FGeometry Geom;
+	if (!BlenderViewModeInternal::GetRenderSurfaceGeometry(VC, Geom))
 	{
 		return false;
 	}
 
-	const FGeometry& Geom = EditorViewport->GetTickSpaceGeometry();
 	const FVector2D LocalSize = Geom.GetLocalSize();
 	const FIntPoint ViewportSize = VC->Viewport->GetSizeXY();
 	if (LocalSize.X <= KINDA_SMALL_NUMBER || LocalSize.Y <= KINDA_SMALL_NUMBER || ViewportSize.X <= 0 || ViewportSize.Y <= 0)
@@ -1064,36 +1135,805 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 	LastDisplayedScalar = 0.0;
 	LastDisplayedVector = FVector::ZeroVector;
 
+	bPickingSnapBase = false;
+	bHasCustomSnapBase = false;
+	HoverSnapBaseWorld = PivotWorld;
+	HoverSnapBaseKind = EBlenderSnapKind::None;
+	SnapBaseWorld = PivotWorld;
+	SnapBaseKind = EBlenderSnapKind::None;
+	bHasActiveSnapTarget = false;
+	ActiveSnapTargetWorld = FVector::ZeroVector;
+	ActiveSnapTargetKind = EBlenderSnapKind::None;
+	bCtrlSnapPaused = false;
+
 	TransformLastScreenPos = CursorScreenPos;
 	ScreenToViewportPixel(VC, CursorScreenPos, TransformStartPixel);
 	TransformEffectivePixel = TransformStartPixel;
 
-	// Project pivot to pixel space for Rotate/Scale angle & distance tracking
-	FVector2D PivotLocal;
-	PivotPixel = TransformStartPixel;
-	if (ProjectWorldToOverlayLocal(VC, PivotWorld, PivotLocal))
-	{
-		if (TSharedPtr<SEditorViewport> EditorViewport = VC->GetEditorViewportWidget())
-		{
-			const FVector2D LocalSize = EditorViewport->GetTickSpaceGeometry().GetLocalSize();
-			const FIntPoint ViewportSize = VC->Viewport->GetSizeXY();
-			if (LocalSize.X > KINDA_SMALL_NUMBER && LocalSize.Y > KINDA_SMALL_NUMBER)
-			{
-				PivotPixel.X = PivotLocal.X * (static_cast<double>(ViewportSize.X) / LocalSize.X);
-				PivotPixel.Y = PivotLocal.Y * (static_cast<double>(ViewportSize.Y) / LocalSize.Y);
-			}
-		}
-	}
-
-	const FVector2D StartVec = TransformStartPixel - PivotPixel;
-	LastCursorAngleRad = FMath::Atan2(StartVec.Y, StartVec.X);
-	AccumulatedAngleRad = 0.0;
-	StartScaleDist = FMath::Max(25.0, StartVec.Size());
-	AccumulatedScaleDist = StartScaleDist;
+	RefreshPivotPixelBaseline(VC, TransformStartPixel);
 
 	AttachOverlay(VC);
 	RefreshOverlay();
 	return true;
+}
+
+void FBlenderViewModeInputProcessor::RefreshPivotPixelBaseline(FEditorViewportClient* VC, const FVector2D& CursorPixelPos)
+{
+	FVector2D PivotLocal;
+	PivotPixel = CursorPixelPos;
+	FGeometry SurfaceGeom;
+	if (VC && VC->Viewport && ProjectWorldToOverlayLocal(VC, PivotWorld, PivotLocal) &&
+		BlenderViewModeInternal::GetRenderSurfaceGeometry(VC, SurfaceGeom))
+	{
+		const FVector2D LocalSize = SurfaceGeom.GetLocalSize();
+		const FIntPoint ViewportSize = VC->Viewport->GetSizeXY();
+		if (LocalSize.X > KINDA_SMALL_NUMBER && LocalSize.Y > KINDA_SMALL_NUMBER)
+		{
+			PivotPixel.X = PivotLocal.X * (static_cast<double>(ViewportSize.X) / LocalSize.X);
+			PivotPixel.Y = PivotLocal.Y * (static_cast<double>(ViewportSize.Y) / LocalSize.Y);
+		}
+	}
+
+	const FVector2D StartVec = CursorPixelPos - PivotPixel;
+	LastCursorAngleRad = FMath::Atan2(StartVec.Y, StartVec.X);
+	AccumulatedAngleRad = 0.0;
+	StartScaleDist = FMath::Max(25.0, StartVec.Size());
+	AccumulatedScaleDist = StartScaleDist;
+}
+
+void FBlenderViewModeInputProcessor::RestoreTargetsToInitialPoseForPreview()
+{
+	if (!ControlSnapshots.IsEmpty())
+	{
+		TSet<UControlRig*> DirtyRigs;
+		const FRigControlModifiedContext PreviewContext(EControlRigSetKey::Never);
+		for (const FControlSnapshot& Snap : ControlSnapshots)
+		{
+			if (UControlRig* Rig = Snap.Rig.Get())
+			{
+				Rig->SetControlLocalTransform(
+					Snap.Key.Name,
+					Snap.InitialLocalTransform,
+					/*bNotify=*/true,
+					PreviewContext,
+					/*bSetupUndo=*/false,
+					/*bFixEulerFlips=*/true);
+				DirtyRigs.Add(Rig);
+			}
+		}
+		for (UControlRig* Rig : DirtyRigs)
+		{
+			Rig->Evaluate_AnyThread();
+		}
+	}
+
+	for (const FComponentSnapshot& Snap : ComponentSnapshots)
+	{
+		if (USceneComponent* Comp = Snap.Component.Get())
+		{
+			Comp->SetWorldTransform(Snap.InitialWorldTransform);
+		}
+	}
+
+	for (const FActorSnapshot& Snap : ActorSnapshots)
+	{
+		if (AActor* Actor = Snap.Actor.Get())
+		{
+			Actor->SetActorTransform(Snap.InitialWorldTransform, /*bSweep=*/false, nullptr, ETeleportType::TeleportPhysics);
+		}
+	}
+
+	if (IsEditorViewportValid(TransformViewportClient))
+	{
+		TransformViewportClient->Invalidate(false, false);
+	}
+}
+
+const FBlenderViewModeInputProcessor::FCachedMeshSnapGeometry* FBlenderViewModeInputProcessor::GetOrBuildMeshSnapGeometry(UStaticMesh* StaticMesh) const
+{
+	if (!StaticMesh || !StaticMesh->GetRenderData() || StaticMesh->GetRenderData()->LODResources.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	if (const FCachedMeshSnapGeometry* Found = MeshSnapCache.Find(StaticMesh))
+	{
+		return Found;
+	}
+
+	// Keep cache bounded
+	if (MeshSnapCache.Num() >= 64)
+	{
+		MeshSnapCache.Reset();
+	}
+
+	const TIndirectArray<FStaticMeshLODResources>& LODs = StaticMesh->GetRenderData()->LODResources;
+	int32 ChosenLODIdx = 0;
+	constexpr int32 MaxTrianglesToExtract = 25000;
+	if (LODs[0].GetNumTriangles() > MaxTrianglesToExtract)
+	{
+		for (int32 i = 1; i < LODs.Num(); ++i)
+		{
+			ChosenLODIdx = i;
+			if (LODs[i].GetNumTriangles() <= MaxTrianglesToExtract)
+			{
+				break;
+			}
+		}
+	}
+
+	const FStaticMeshLODResources& LOD = LODs[ChosenLODIdx];
+	const FPositionVertexBuffer& PosBuffer = LOD.VertexBuffers.PositionVertexBuffer;
+	const uint32 NumRawVerts = PosBuffer.GetNumVertices();
+	if (NumRawVerts == 0)
+	{
+		return nullptr;
+	}
+
+	FCachedMeshSnapGeometry Geom;
+	TMap<FIntVector, int32> QuantizedToUnique;
+	QuantizedToUnique.Reserve(NumRawVerts);
+	TArray<int32> RawToUnique;
+	RawToUnique.SetNumUninitialized(NumRawVerts);
+
+	for (uint32 v = 0; v < NumRawVerts; ++v)
+	{
+		const FVector3f P = PosBuffer.VertexPosition(v);
+		const FIntVector Key(
+			FMath::RoundToInt(P.X * 100.0f),
+			FMath::RoundToInt(P.Y * 100.0f),
+			FMath::RoundToInt(P.Z * 100.0f));
+		if (const int32* Existing = QuantizedToUnique.Find(Key))
+		{
+			RawToUnique[v] = *Existing;
+		}
+		else
+		{
+			const int32 NewIdx = Geom.UniqueVertices.Add(P);
+			QuantizedToUnique.Add(Key, NewIdx);
+			RawToUnique[v] = NewIdx;
+		}
+	}
+
+	// Extract real edges from index buffer, filtering out internal coplanar quad diagonals
+	const FIndexArrayView Indices = LOD.IndexBuffer.GetArrayView();
+	const int32 NumTris = Indices.Num() / 3;
+
+	struct FEdgeAccum
+	{
+		FVector3f FirstNormal = FVector3f::ZeroVector;
+		int32 Count = 0;
+		bool bCoplanarDiagonal = false;
+	};
+	TMap<uint64, FEdgeAccum> EdgeMap;
+	EdgeMap.Reserve(NumTris * 2);
+
+	auto MakeEdgeKey = [](int32 A, int32 B) -> uint64
+	{
+		const uint32 Lo = static_cast<uint32>(FMath::Min(A, B));
+		const uint32 Hi = static_cast<uint32>(FMath::Max(A, B));
+		return (static_cast<uint64>(Lo) << 32) | static_cast<uint64>(Hi);
+	};
+
+	for (int32 t = 0; t < NumTris; ++t)
+	{
+		const uint32 r0 = Indices[t * 3 + 0];
+		const uint32 r1 = Indices[t * 3 + 1];
+		const uint32 r2 = Indices[t * 3 + 2];
+		if (r0 >= NumRawVerts || r1 >= NumRawVerts || r2 >= NumRawVerts)
+		{
+			continue;
+		}
+		const int32 u0 = RawToUnique[r0];
+		const int32 u1 = RawToUnique[r1];
+		const int32 u2 = RawToUnique[r2];
+		if (u0 == u1 || u1 == u2 || u2 == u0)
+		{
+			continue;
+		}
+
+		const FVector3f& P0 = Geom.UniqueVertices[u0];
+		const FVector3f& P1 = Geom.UniqueVertices[u1];
+		const FVector3f& P2 = Geom.UniqueVertices[u2];
+		const FVector3f TriNormal = FVector3f::CrossProduct(P1 - P0, P2 - P0).GetSafeNormal();
+
+		const int32 Pairs[3][2] = { { u0, u1 }, { u1, u2 }, { u2, u0 } };
+		for (int32 e = 0; e < 3; ++e)
+		{
+			const uint64 Key = MakeEdgeKey(Pairs[e][0], Pairs[e][1]);
+			FEdgeAccum& Acc = EdgeMap.FindOrAdd(Key);
+			if (Acc.Count == 0)
+			{
+				Acc.FirstNormal = TriNormal;
+				Acc.Count = 1;
+			}
+			else if (Acc.Count == 1)
+			{
+				Acc.Count = 2;
+				// Two triangles sharing an edge with essentially identical normals -> flat quad diagonal
+				Acc.bCoplanarDiagonal = (FVector3f::DotProduct(Acc.FirstNormal, TriNormal) > 0.999f);
+			}
+			else
+			{
+				++Acc.Count;
+				Acc.bCoplanarDiagonal = false;
+			}
+		}
+	}
+
+	Geom.SharpEdges.Reserve(EdgeMap.Num());
+	for (const TPair<uint64, FEdgeAccum>& Pair : EdgeMap)
+	{
+		if (!Pair.Value.bCoplanarDiagonal)
+		{
+			const int32 A = static_cast<int32>(Pair.Key >> 32);
+			const int32 B = static_cast<int32>(Pair.Key & 0xFFFFFFFFull);
+			Geom.SharpEdges.Emplace(A, B);
+		}
+	}
+
+	return &MeshSnapCache.Add(StaticMesh, MoveTemp(Geom));
+}
+
+bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
+	FEditorViewportClient* VC,
+	const FVector2D& ScreenPos,
+	bool bIgnoreDraggedTargets,
+	FVector& OutWorldPos,
+	EBlenderSnapKind& OutKind) const
+{
+	OutKind = EBlenderSnapKind::None;
+	if (!IsEditorViewportValid(VC) || !VC->GetScene())
+	{
+		return false;
+	}
+
+	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
+	const double SnapRadiusLocal = Settings ? static_cast<double>(Settings->SnapVertexPixelRadius) : 24.0;
+	const bool bWantVertex = !Settings || Settings->bSnapToVertex;
+	const bool bWantEdge = !Settings || Settings->bSnapToEdge;
+	const bool bWantEdgeCenter = !Settings || Settings->bSnapToEdgeCenter;
+	const bool bWantFace = !Settings || Settings->bSnapToFace;
+	const bool bWantControl = !Settings || Settings->bSnapToControlRig;
+
+	FVector2D PixelPos;
+	if (!ScreenToViewportPixel(VC, ScreenPos, PixelPos))
+	{
+		return false;
+	}
+
+	FGeometry HostGeom;
+	if (!BlenderViewModeInternal::GetRenderSurfaceGeometry(VC, HostGeom))
+	{
+		return false;
+	}
+	const FVector2D LocalSize = HostGeom.GetLocalSize();
+	const FIntPoint ViewportSize = VC->Viewport->GetSizeXY();
+	if (LocalSize.X <= KINDA_SMALL_NUMBER || LocalSize.Y <= KINDA_SMALL_NUMBER || ViewportSize.X <= 0 || ViewportSize.Y <= 0)
+	{
+		return false;
+	}
+	const FVector2D PixelToLocal(LocalSize.X / static_cast<double>(ViewportSize.X), LocalSize.Y / static_cast<double>(ViewportSize.Y));
+	const FVector2D CursorLocal = HostGeom.AbsoluteToLocal(ScreenPos);
+
+	// Compute FSceneView ONCE for all projections in this probe (fast & consistent)
+	FSceneViewFamilyContext ViewFamily(FSceneViewFamily::ConstructionValues(
+		VC->Viewport,
+		VC->GetScene(),
+		VC->EngineShowFlags));
+	FSceneView* SceneView = VC->CalcSceneView(&ViewFamily);
+	if (!SceneView)
+	{
+		return false;
+	}
+
+	const FVector ViewLoc = VC->GetViewLocation();
+	const FVector ViewForward = VC->GetViewRotation().Vector();
+	const bool bPerspective = VC->IsPerspective();
+
+	auto ProjectLocal = [&](const FVector& WorldPos, FVector2D& OutLocal, double& OutDepth) -> bool
+	{
+		OutDepth = FVector::DotProduct(WorldPos - ViewLoc, ViewForward);
+		if (bPerspective && OutDepth < 1.0)
+		{
+			return false;
+		}
+		FVector2D Px;
+		if (!SceneView->WorldToPixel(WorldPos, Px))
+		{
+			return false;
+		}
+		OutLocal.X = Px.X * PixelToLocal.X;
+		OutLocal.Y = Px.Y * PixelToLocal.Y;
+		return true;
+	};
+
+	FVector RayOrigin = FVector::ZeroVector;
+	FVector RayDir = FVector::ForwardVector;
+	SceneView->DeprojectFVector2D(PixelPos, RayOrigin, RayDir);
+	RayDir.Normalize();
+
+	// Collect actors to ignore when probing a Move snap destination (prevents self-snapping)
+	TSet<TWeakObjectPtr<AActor>> ActorsToIgnore;
+	TSet<FRigElementKey> IgnoredControls;
+	if (bIgnoreDraggedTargets)
+	{
+		auto AddActorHierarchy = [&ActorsToIgnore](AActor* RootActor)
+		{
+			if (!RootActor)
+			{
+				return;
+			}
+			ActorsToIgnore.Add(RootActor);
+			TArray<AActor*> AttachedActors;
+			RootActor->GetAttachedActors(AttachedActors, /*bResetArray=*/false, /*bRecursivelyIncludeAttachedActors=*/true);
+			for (AActor* Child : AttachedActors)
+			{
+				if (Child)
+				{
+					ActorsToIgnore.Add(Child);
+				}
+			}
+		};
+
+		for (const FActorSnapshot& Snap : ActorSnapshots)
+		{
+			AddActorHierarchy(Snap.Actor.Get());
+		}
+		for (const FComponentSnapshot& Snap : ComponentSnapshots)
+		{
+			if (USceneComponent* Comp = Snap.Component.Get())
+			{
+				AddActorHierarchy(Comp->GetOwner());
+			}
+		}
+		for (const FControlSnapshot& Snap : ControlSnapshots)
+		{
+			IgnoredControls.Add(Snap.Key);
+		}
+	}
+
+	// 1. Complex visibility ray trace under cursor
+	FHitResult SurfaceHit;
+	bool bHasSurfaceHit = false;
+	double SurfaceHitDepth = TNumericLimits<double>::Max();
+	if (UWorld* World = VC->GetWorld())
+	{
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(BlenderSnapBase), /*bTraceComplex=*/true);
+		for (const TWeakObjectPtr<AActor>& IgnoredActor : ActorsToIgnore)
+		{
+			if (AActor* Actor = IgnoredActor.Get())
+			{
+				Params.AddIgnoredActor(Actor);
+			}
+		}
+		bHasSurfaceHit = World->LineTraceSingleByChannel(
+			SurfaceHit,
+			RayOrigin,
+			RayOrigin + RayDir * 100000.0,
+			ECC_Visibility,
+			Params);
+		if (bHasSurfaceHit)
+		{
+			SurfaceHitDepth = FVector::DotProduct(SurfaceHit.ImpactPoint - ViewLoc, ViewForward);
+		}
+	}
+
+	// 2. Gather candidate StaticMeshComponents (hit mesh + selected meshes when picking base + HitProxy actor)
+	TArray<const UStaticMeshComponent*> CandidateSMCs;
+	auto AddActorSMCs = [&](const AActor* Actor)
+	{
+		if (!Actor || Actor->IsHiddenEd() || (bIgnoreDraggedTargets && ActorsToIgnore.Contains(const_cast<AActor*>(Actor))))
+		{
+			return;
+		}
+		TInlineComponentArray<UStaticMeshComponent*> SMCs(Actor);
+		for (const UStaticMeshComponent* SMC : SMCs)
+		{
+			if (SMC && SMC->IsVisible() && SMC->GetStaticMesh())
+			{
+				CandidateSMCs.AddUnique(SMC);
+			}
+		}
+	};
+
+	if (bHasSurfaceHit)
+	{
+		if (const UStaticMeshComponent* HitSMC = Cast<UStaticMeshComponent>(SurfaceHit.GetComponent()))
+		{
+			if (HitSMC->GetStaticMesh())
+			{
+				CandidateSMCs.AddUnique(HitSMC);
+			}
+		}
+		AddActorSMCs(SurfaceHit.GetActor());
+	}
+
+	// When picking Base: always include the transforming selection's StaticMeshes so silhouette corners snap even slightly outside the mesh!
+	if (!bIgnoreDraggedTargets)
+	{
+		for (const FActorSnapshot& Snap : ActorSnapshots)
+		{
+			AddActorSMCs(Snap.Actor.Get());
+		}
+		for (const FComponentSnapshot& Snap : ComponentSnapshots)
+		{
+			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Snap.Component.Get()))
+			{
+				if (SMC->GetStaticMesh())
+				{
+					CandidateSMCs.AddUnique(SMC);
+				}
+			}
+		}
+	}
+
+	// Also check HitProxy under cursor (catches actors without visibility collision or near silhouettes)
+	if (HHitProxy* HitProxy = VC->Viewport->GetHitProxy(FMath::RoundToInt(PixelPos.X), FMath::RoundToInt(PixelPos.Y)))
+	{
+		if (HitProxy->IsA(HActor::StaticGetType()))
+		{
+			const HActor* ActorProxy = static_cast<const HActor*>(HitProxy);
+			AddActorSMCs(ActorProxy->Actor);
+		}
+	}
+
+	// 3. Evaluate Vertex / Edge Center / Edge across all candidate StaticMeshes
+	bool bFoundVert = false;
+	double BestVertScore = SnapRadiusLocal;
+	FVector BestVertWorld = FVector::ZeroVector;
+
+	bool bFoundMid = false;
+	double BestMidScore = SnapRadiusLocal * 0.90;
+	FVector BestMidWorld = FVector::ZeroVector;
+
+	bool bFoundEdge = false;
+	double BestEdgeScore = FMath::Min(15.0, SnapRadiusLocal * 0.65);
+	FVector BestEdgeWorld = FVector::ZeroVector;
+
+	if (bWantVertex || bWantEdgeCenter || bWantEdge)
+	{
+		for (const UStaticMeshComponent* SMC : CandidateSMCs)
+		{
+			const FCachedMeshSnapGeometry* Geom = GetOrBuildMeshSnapGeometry(SMC->GetStaticMesh());
+			if (!Geom)
+			{
+				continue;
+			}
+
+			const FTransform& CompToWorld = SMC->GetComponentTransform();
+			const int32 NumVerts = Geom->UniqueVertices.Num();
+
+			TArray<FVector> WorldVerts;
+			TArray<FVector2D> LocalVerts;
+			TArray<double> DepthVerts;
+			TArray<uint8> ValidVerts;
+			WorldVerts.SetNumUninitialized(NumVerts);
+			LocalVerts.SetNumUninitialized(NumVerts);
+			DepthVerts.SetNumUninitialized(NumVerts);
+			ValidVerts.SetNumZeroed(NumVerts);
+
+			for (int32 i = 0; i < NumVerts; ++i)
+			{
+				const FVector W = CompToWorld.TransformPosition(FVector(Geom->UniqueVertices[i]));
+				WorldVerts[i] = W;
+				FVector2D L;
+				double D = 0.0;
+				if (ProjectLocal(W, L, D))
+				{
+					LocalVerts[i] = L;
+					DepthVerts[i] = D;
+					ValidVerts[i] = 1;
+
+					if (bWantVertex)
+					{
+						const double Dist2D = FVector2D::Distance(CursorLocal, L);
+						if (Dist2D < SnapRadiusLocal)
+						{
+							// Slightly favor front-facing vertices over backside corners occluded behind the hit surface
+							const double OcclusionPenalty = (bHasSurfaceHit && D > SurfaceHitDepth + 15.0) ? 10.0 : 0.0;
+							const double Score = Dist2D + OcclusionPenalty;
+							if (Score < BestVertScore)
+							{
+								BestVertScore = Score;
+								BestVertWorld = W;
+								bFoundVert = true;
+							}
+						}
+					}
+				}
+			}
+
+			if (bWantEdgeCenter || bWantEdge)
+			{
+				for (const TPair<int32, int32>& Edge : Geom->SharpEdges)
+				{
+					const int32 A = Edge.Key;
+					const int32 B = Edge.Value;
+					if (!ValidVerts[A] || !ValidVerts[B])
+					{
+						continue;
+					}
+
+					const FVector& WA = WorldVerts[A];
+					const FVector& WB = WorldVerts[B];
+					const FVector2D& LA = LocalVerts[A];
+					const FVector2D& LB = LocalVerts[B];
+
+					if (bWantEdgeCenter)
+					{
+						const FVector WMid = (WA + WB) * 0.5;
+						FVector2D LMid;
+						double DMid = 0.0;
+						if (ProjectLocal(WMid, LMid, DMid))
+						{
+							const double Dist2D = FVector2D::Distance(CursorLocal, LMid);
+							if (Dist2D < SnapRadiusLocal * 0.90)
+							{
+								const double OcclusionPenalty = (bHasSurfaceHit && DMid > SurfaceHitDepth + 15.0) ? 10.0 : 0.0;
+								const double Score = Dist2D + OcclusionPenalty;
+								if (Score < BestMidScore)
+								{
+									BestMidScore = Score;
+									BestMidWorld = WMid;
+									bFoundMid = true;
+								}
+							}
+						}
+					}
+
+					if (bWantEdge)
+					{
+						const FVector2D Seg = LB - LA;
+						const double LenSq = Seg.SizeSquared();
+						if (LenSq < 1.0)
+						{
+							continue;
+						}
+						const double T2D = FMath::Clamp(FVector2D::DotProduct(CursorLocal - LA, Seg) / LenSq, 0.0, 1.0);
+						const FVector2D Closest2D = LA + Seg * T2D;
+						const double Dist2D = FVector2D::Distance(CursorLocal, Closest2D);
+						if (Dist2D < FMath::Min(15.0, SnapRadiusLocal * 0.65))
+						{
+							// Compute perspective-accurate 3D point along edge via ray-to-edge closest point
+							FVector WEdge = FMath::Lerp(WA, WB, T2D);
+							const FVector EdgeVec = WB - WA;
+							const double EdgeLen = EdgeVec.Size();
+							if (EdgeLen > KINDA_SMALL_NUMBER)
+							{
+								const FVector EdgeDir = EdgeVec / EdgeLen;
+								double ParamS = 0.0;
+								if (BlenderViewModeInternal::ClosestPointOnLineToRay(WA, EdgeDir, RayOrigin, RayDir, bPerspective, ParamS))
+								{
+									ParamS = FMath::Clamp(ParamS, 0.0, EdgeLen);
+									WEdge = WA + EdgeDir * ParamS;
+								}
+							}
+							const double DEdge = FVector::DotProduct(WEdge - ViewLoc, ViewForward);
+							const double OcclusionPenalty = (bHasSurfaceHit && DEdge > SurfaceHitDepth + 15.0) ? 10.0 : 0.0;
+							const double Score = Dist2D + OcclusionPenalty;
+							if (Score < BestEdgeScore)
+							{
+								BestEdgeScore = Score;
+								BestEdgeWorld = WEdge;
+								bFoundEdge = true;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 4. SkeletalMesh / BSP vertex fallback via UE 5.9 FSnappingUtils when StaticMesh vertex didn't hit
+	if (bWantVertex && !bFoundVert)
+	{
+		const FVector VertexSeed = bHasSurfaceHit ? SurfaceHit.ImpactPoint : PivotWorld;
+		FVector CandidateVertex = VertexSeed;
+		FVector DummyNormal = FVector::UpVector;
+		if (FSnappingUtils::SnapLocationToNearestVertex(
+			CandidateVertex,
+			PixelPos,
+			VC,
+			DummyNormal,
+			/*bDrawVertHelpers=*/false,
+			ActorsToIgnore))
+		{
+			FVector2D VertLocal;
+			double VertDepth = 0.0;
+			if (ProjectLocal(CandidateVertex, VertLocal, VertDepth))
+			{
+				const double Dist2D = FVector2D::Distance(CursorLocal, VertLocal);
+				if (Dist2D < BestVertScore)
+				{
+					BestVertScore = Dist2D;
+					BestVertWorld = CandidateVertex;
+					bFoundVert = true;
+				}
+			}
+		}
+	}
+
+	// 5. Control Rig control centers (in Animation Mode)
+	bool bFoundCtrl = false;
+	double BestCtrlDist = SnapRadiusLocal;
+	FVector BestCtrlWorld = FVector::ZeroVector;
+	if (bWantControl && TransformControlRigMode)
+	{
+		const TArray<UControlRig*> ActiveRigs = TransformControlRigMode->GetControlRigsArray(/*bIsVisible=*/true);
+		for (UControlRig* Rig : ActiveRigs)
+		{
+			if (!Rig || !Rig->GetHierarchy())
+			{
+				continue;
+			}
+			const FTransform CompTransform = BlenderViewModeInternal::GetRigHostingWorldTransform(Rig);
+			URigHierarchy* Hierarchy = Rig->GetHierarchy();
+			TArray<FRigControlElement*> Controls;
+			Rig->GetControlsInOrder(Controls);
+			for (const FRigControlElement* Ctrl : Controls)
+			{
+				if (!Ctrl)
+				{
+					continue;
+				}
+				const FControlSettingsTopology& Topo = Hierarchy->GetControlSettingsTopology(Ctrl);
+				if (Topo.AnimationType != ERigControlAnimationType::AnimationControl &&
+					Topo.AnimationType != ERigControlAnimationType::ProxyControl)
+				{
+					continue;
+				}
+				if (bIgnoreDraggedTargets && IgnoredControls.Contains(Ctrl->GetKey()))
+				{
+					continue;
+				}
+
+				const FVector CtrlWorld = (Rig->GetControlGlobalTransform(Ctrl->GetFName()) * CompTransform).GetLocation();
+				FVector2D CtrlLocal;
+				double CtrlDepth = 0.0;
+				if (ProjectLocal(CtrlWorld, CtrlLocal, CtrlDepth))
+				{
+					const double Dist2D = FVector2D::Distance(CursorLocal, CtrlLocal);
+					if (Dist2D < BestCtrlDist)
+					{
+						BestCtrlDist = Dist2D;
+						BestCtrlWorld = CtrlWorld;
+						bFoundCtrl = true;
+					}
+				}
+			}
+		}
+	}
+
+	// Priority resolution (matches Blender: Vertex > Edge Center > Control > Edge > Face)
+	if (bFoundVert)
+	{
+		OutWorldPos = BestVertWorld;
+		OutKind = EBlenderSnapKind::Vertex;
+		return true;
+	}
+	if (bFoundMid)
+	{
+		OutWorldPos = BestMidWorld;
+		OutKind = EBlenderSnapKind::EdgeCenter;
+		return true;
+	}
+	if (bFoundCtrl)
+	{
+		OutWorldPos = BestCtrlWorld;
+		OutKind = EBlenderSnapKind::Control;
+		return true;
+	}
+	if (bFoundEdge)
+	{
+		OutWorldPos = BestEdgeWorld;
+		OutKind = EBlenderSnapKind::Edge;
+		return true;
+	}
+	if (bWantFace && bHasSurfaceHit)
+	{
+		OutWorldPos = SurfaceHit.ImpactPoint;
+		OutKind = EBlenderSnapKind::Surface;
+		return true;
+	}
+
+	// Empty-space plane fallback ONLY when picking Base so user can always confirm a pivot even in mid-air
+	if (!bIgnoreDraggedTargets && !RayDir.IsNearlyZero())
+	{
+		FVector PlaneHit;
+		if (BlenderViewModeInternal::IntersectRayWithPlane(
+			RayOrigin,
+			RayDir,
+			PivotWorld,
+			ViewForward,
+			bPerspective,
+			PlaneHit))
+		{
+			OutWorldPos = PlaneHit;
+			OutKind = EBlenderSnapKind::Plane;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+void FBlenderViewModeInputProcessor::BeginPickSnapBase(const FVector2D& CursorScreenPos)
+{
+	if (TransformMode == EBlenderTransformMode::None || !IsEditorViewportValid(TransformViewportClient))
+	{
+		return;
+	}
+
+	bPickingSnapBase = true;
+	bHasActiveSnapTarget = false;
+	ActiveSnapTargetKind = EBlenderSnapKind::None;
+
+	// Restore selection to initial pose while picking the base point on the model (matching Blender B-key behavior)
+	RestoreTargetsToInitialPoseForPreview();
+
+	UpdatePickSnapBase(CursorScreenPos);
+}
+
+void FBlenderViewModeInputProcessor::UpdatePickSnapBase(const FVector2D& CursorScreenPos)
+{
+	if (!bPickingSnapBase || !IsEditorViewportValid(TransformViewportClient))
+	{
+		return;
+	}
+
+	TransformLastScreenPos = CursorScreenPos;
+	if (!ProbeSnapPoint(TransformViewportClient, CursorScreenPos, /*bIgnoreDraggedTargets=*/false, HoverSnapBaseWorld, HoverSnapBaseKind))
+	{
+		HoverSnapBaseWorld = PivotWorld;
+		HoverSnapBaseKind = EBlenderSnapKind::None;
+	}
+	RefreshOverlay();
+}
+
+void FBlenderViewModeInputProcessor::ConfirmPickSnapBase(const FVector2D& CursorScreenPos)
+{
+	if (!bPickingSnapBase || !IsEditorViewportValid(TransformViewportClient))
+	{
+		return;
+	}
+
+	TransformLastScreenPos = CursorScreenPos;
+	ProbeSnapPoint(TransformViewportClient, CursorScreenPos, /*bIgnoreDraggedTargets=*/false, HoverSnapBaseWorld, HoverSnapBaseKind);
+
+	bPickingSnapBase = false;
+	bHasCustomSnapBase = true;
+	SnapBaseWorld = HoverSnapBaseWorld;
+	SnapBaseKind = HoverSnapBaseKind;
+
+	// Use the picked Base point as both the Move snap anchor AND the temporary Rotate/Scale pivot
+	PivotWorld = SnapBaseWorld;
+
+	FVector2D CurPixel;
+	if (ScreenToViewportPixel(TransformViewportClient, CursorScreenPos, CurPixel))
+	{
+		TransformStartPixel = CurPixel;
+		TransformEffectivePixel = CurPixel;
+		RefreshPivotPixelBaseline(TransformViewportClient, CurPixel);
+	}
+
+	bHasActiveSnapTarget = false;
+	ActiveSnapTargetKind = EBlenderSnapKind::None;
+
+	ApplyModalTransformFromState(/*bFinalCommit=*/false);
+	RefreshOverlay();
+}
+
+void FBlenderViewModeInputProcessor::CancelPickSnapBase()
+{
+	if (!bPickingSnapBase)
+	{
+		return;
+	}
+
+	bPickingSnapBase = false;
+	ApplyModalTransformFromState(/*bFinalCommit=*/false);
+	RefreshOverlay();
 }
 
 void FBlenderViewModeInputProcessor::SwitchModalTransformMode(EBlenderTransformMode NewMode)
@@ -1233,11 +2073,17 @@ bool FBlenderViewModeInputProcessor::TryParseNumericValue(double& OutValue) cons
 	return FMath::IsFinite(OutValue);
 }
 
-void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& CursorScreenPos, bool bShiftHeld)
+void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& CursorScreenPos, bool bShiftHeld, bool bCtrlHeld)
 {
 	if (!IsEditorViewportValid(TransformViewportClient))
 	{
 		CancelModalTransform();
+		return;
+	}
+
+	if (bPickingSnapBase)
+	{
+		UpdatePickSnapBase(CursorScreenPos);
 		return;
 	}
 
@@ -1249,6 +2095,8 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 		return;
 	}
 	TransformLastScreenPos = CursorScreenPos;
+
+	bCtrlSnapPaused = bCtrlHeld;
 
 	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
 	const double Precision = (bShiftHeld && Settings) ? static_cast<double>(Settings->PrecisionMultiplier) : 1.0;
@@ -1273,6 +2121,22 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 	const double PrevDist = PrevFromPivot.Size();
 	const double CurDist = CurFromPivot.Size();
 	AccumulatedScaleDist += (CurDist - PrevDist) * Precision;
+
+	// Auto target snapping after B-key base pick during Move (hold Ctrl to temporarily pause snapping)
+	if (TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase && !bCtrlSnapPaused && NumericInput.IsEmpty())
+	{
+		bHasActiveSnapTarget = ProbeSnapPoint(
+			TransformViewportClient,
+			CursorScreenPos,
+			/*bIgnoreDraggedTargets=*/true,
+			ActiveSnapTargetWorld,
+			ActiveSnapTargetKind);
+	}
+	else
+	{
+		bHasActiveSnapTarget = false;
+		ActiveSnapTargetKind = EBlenderSnapKind::None;
+	}
 
 	if (NumericInput.IsEmpty())
 	{
@@ -1334,6 +2198,27 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 			return GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace) * NumericVal;
 		}
 		return ViewRight * NumericVal;
+	}
+
+	// Snap Base -> Target snap delta (when B-key base is set and Ctrl isn't pausing snap)
+	if (bHasCustomSnapBase && !bCtrlSnapPaused && bHasActiveSnapTarget)
+	{
+		const FVector RawDelta = ActiveSnapTargetWorld - SnapBaseWorld;
+		if (AxisConstraint == EBlenderAxisConstraint::AxisX ||
+			AxisConstraint == EBlenderAxisConstraint::AxisY ||
+			AxisConstraint == EBlenderAxisConstraint::AxisZ)
+		{
+			const FVector AxisDir = GetConstraintAxisWorld(AxisConstraint, ConstraintSpace);
+			return AxisDir * FVector::DotProduct(RawDelta, AxisDir);
+		}
+		if (AxisConstraint == EBlenderAxisConstraint::PlaneYZ ||
+			AxisConstraint == EBlenderAxisConstraint::PlaneXZ ||
+			AxisConstraint == EBlenderAxisConstraint::PlaneXY)
+		{
+			const FVector ExcludedNormal = GetConstraintAxisWorld(AxisConstraint, ConstraintSpace);
+			return RawDelta - ExcludedNormal * FVector::DotProduct(RawDelta, ExcludedNormal);
+		}
+		return RawDelta;
 	}
 
 	FVector StartOrigin, StartDir, CurOrigin, CurDir;
@@ -1623,6 +2508,10 @@ void FBlenderViewModeInputProcessor::ConfirmModalTransform()
 	AxisConstraint = EBlenderAxisConstraint::None;
 	ConstraintSpace = EBlenderConstraintSpace::Global;
 	NumericInput.Reset();
+	bPickingSnapBase = false;
+	bHasCustomSnapBase = false;
+	bHasActiveSnapTarget = false;
+	bCtrlSnapPaused = false;
 	ControlSnapshots.Reset();
 	ActorSnapshots.Reset();
 	ComponentSnapshots.Reset();
@@ -1710,6 +2599,10 @@ void FBlenderViewModeInputProcessor::CancelModalTransform()
 	AxisConstraint = EBlenderAxisConstraint::None;
 	ConstraintSpace = EBlenderConstraintSpace::Global;
 	NumericInput.Reset();
+	bPickingSnapBase = false;
+	bHasCustomSnapBase = false;
+	bHasActiveSnapTarget = false;
+	bCtrlSnapPaused = false;
 	ControlSnapshots.Reset();
 	ActorSnapshots.Reset();
 	ComponentSnapshots.Reset();
@@ -1919,6 +2812,38 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 
 	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
 	const FString YKeyName = Settings ? Settings->AxisYKey.GetFName().ToString() : TEXT("V");
+	const FString SnapBaseKeyName = Settings ? Settings->SnapBaseKey.GetFName().ToString() : TEXT("B");
+	TSharedPtr<SEditorViewport> Host = TransformViewportClient->GetEditorViewportWidget();
+
+	// Special overlay layout while picking the Snap Base / Temporary Pivot (B key)
+	if (bPickingSnapBase)
+	{
+		const bool bIsMove = (TransformMode == EBlenderTransformMode::Translate);
+		const TCHAR* KindLabel = BlenderViewModeInternal::GetSnapKindLabel(HoverSnapBaseKind);
+		State.AccentColor = BlenderViewModeInternal::ColorSnapBase;
+		State.HeaderText = FString::Printf(
+			TEXT("%s  [%s]"),
+			bIsMove ? TEXT("PICK SNAP BASE") : TEXT("PICK TEMP PIVOT"),
+			(KindLabel && *KindLabel) ? KindLabel : TEXT("Point"));
+		State.SubText = FString::Printf(
+			TEXT("Hover Vertex / Control / Surface · LMB Confirm · %s / RMB / Esc Back"),
+			*SnapBaseKeyName);
+
+		FVector2D BaseLocal;
+		if (ProjectWorldToOverlayLocal(TransformViewportClient, HoverSnapBaseWorld, BaseLocal))
+		{
+			FBlenderOverlayMarker Marker;
+			Marker.LocalPos = BaseLocal;
+			Marker.Color = BlenderViewModeInternal::ColorSnapBase;
+			Marker.Radius = 8.0f;
+			Marker.Shape = BlenderViewModeInternal::GetSnapMarkerShape(HoverSnapBaseKind);
+			Marker.Tag = BlenderViewModeInternal::GetSnapKindShortTag(HoverSnapBaseKind);
+			State.Markers.Add(Marker);
+		}
+
+		OverlayWidget->UpdateState(State);
+		return;
+	}
 
 	// Mode label & value string
 	FString ModeStr;
@@ -1985,18 +2910,51 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	}
 
 	State.HeaderText = FString::Printf(TEXT("%s%s   %s"), *ModeStr, *AxisStr, *ValueStr);
+	if (bHasCustomSnapBase)
+	{
+		if (TransformMode == EBlenderTransformMode::Translate)
+		{
+			if (bCtrlSnapPaused)
+			{
+				State.HeaderText += TEXT("   [SNAP PAUSED]");
+			}
+			else if (bHasActiveSnapTarget)
+			{
+				State.HeaderText += FString::Printf(TEXT("   [SNAP: %s]"), BlenderViewModeInternal::GetSnapKindLabel(ActiveSnapTargetKind));
+			}
+			else
+			{
+				State.HeaderText += TEXT("   [SNAP READY]");
+			}
+		}
+		else
+		{
+			State.HeaderText += TEXT("   [TEMP PIVOT]");
+		}
+	}
 	if (!NumericInput.IsEmpty())
 	{
 		State.HeaderText += FString::Printf(TEXT("   |   Input: %s"), *NumericInput);
 	}
 
-	State.SubText = FString::Printf(
-		TEXT("X / %s(Y) / Z Axis (2x Local) · Shift+Axis Plane · 0-9 Value · LMB/Enter Confirm · RMB/Esc Cancel"),
-		*YKeyName);
+	if (TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase)
+	{
+		State.SubText = FString::Printf(
+			TEXT("X/%s(Y)/Z Axis · %s Repick Base · Hold Ctrl Pause Snap · LMB/Enter Confirm · RMB/Esc Cancel"),
+			*YKeyName, *SnapBaseKeyName);
+	}
+	else
+	{
+		State.SubText = FString::Printf(
+			TEXT("X/%s(Y)/Z Axis (2x Local) · %s %s · 0-9 Value · LMB/Enter Confirm · RMB/Esc Cancel"),
+			*YKeyName, *SnapBaseKeyName,
+			(TransformMode == EBlenderTransformMode::Translate) ? TEXT("Snap Base") : TEXT("Temp Pivot"));
+	}
 
 	// Helper to project an infinite 3D guide line through PivotWorld safely (clipped in front of camera near plane)
-	TSharedPtr<SEditorViewport> Host = TransformViewportClient->GetEditorViewportWidget();
-	const FVector2D ViewLocalSize = Host.IsValid() ? Host->GetTickSpaceGeometry().GetLocalSize() : FVector2D(1920.0, 1080.0);
+	FGeometry SurfaceGeom;
+	const bool bHasSurfaceGeom = BlenderViewModeInternal::GetRenderSurfaceGeometry(TransformViewportClient, SurfaceGeom);
+	const FVector2D ViewLocalSize = bHasSurfaceGeom ? SurfaceGeom.GetLocalSize() : FVector2D(1920.0, 1080.0);
 	const double LineExtend = ViewLocalSize.Size() * 1.5;
 
 	auto AddProjectedAxisLine = [&](const FVector& AxisDir, const FLinearColor& Color, float Thickness)
@@ -2077,15 +3035,72 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 		break;
 	}
 
+	// Custom Snap Base / Temp Pivot & Move Snap Target markers
+	if (bHasCustomSnapBase)
+	{
+		if (TransformMode == EBlenderTransformMode::Translate)
+		{
+			const FVector MovedBaseWorld = SnapBaseWorld + LastDisplayedVector;
+			FVector2D MovedBaseLocal;
+			if (ProjectWorldToOverlayLocal(TransformViewportClient, MovedBaseWorld, MovedBaseLocal))
+			{
+				FBlenderOverlayMarker BaseMarker;
+				BaseMarker.LocalPos = MovedBaseLocal;
+				BaseMarker.Color = BlenderViewModeInternal::ColorSnapBase;
+				BaseMarker.Radius = 6.5f;
+				BaseMarker.Shape = BlenderViewModeInternal::GetSnapMarkerShape(SnapBaseKind);
+				BaseMarker.Tag = TEXT("BASE");
+				State.Markers.Add(BaseMarker);
+			}
+
+			if (bHasActiveSnapTarget && !bCtrlSnapPaused)
+			{
+				FVector2D TargetLocal;
+				if (ProjectWorldToOverlayLocal(TransformViewportClient, ActiveSnapTargetWorld, TargetLocal))
+				{
+					FBlenderOverlayMarker TargetMarker;
+					TargetMarker.LocalPos = TargetLocal;
+					TargetMarker.Color = BlenderViewModeInternal::ColorSnapTarget;
+					TargetMarker.Radius = 8.5f;
+					TargetMarker.Shape = BlenderViewModeInternal::GetSnapMarkerShape(ActiveSnapTargetKind);
+					TargetMarker.Tag = BlenderViewModeInternal::GetSnapKindShortTag(ActiveSnapTargetKind);
+					State.Markers.Add(TargetMarker);
+
+					FVector2D OrigBaseLocal;
+					if (ProjectWorldToOverlayLocal(TransformViewportClient, SnapBaseWorld, OrigBaseLocal))
+					{
+						State.bHasTether = true;
+						State.PivotLocalPos = OrigBaseLocal;
+						State.CursorLocalPos = TargetLocal;
+					}
+				}
+			}
+		}
+		else
+		{
+			FVector2D PivotLocal;
+			if (ProjectWorldToOverlayLocal(TransformViewportClient, PivotWorld, PivotLocal))
+			{
+				FBlenderOverlayMarker PivotMarker;
+				PivotMarker.LocalPos = PivotLocal;
+				PivotMarker.Color = BlenderViewModeInternal::ColorSnapBase;
+				PivotMarker.Radius = 7.5f;
+				PivotMarker.Shape = EBlenderMarkerShape::Diamond;
+				PivotMarker.Tag = TEXT("PIVOT");
+				State.Markers.Add(PivotMarker);
+			}
+		}
+	}
+
 	// Pivot-to-cursor tether for Rotate & Scale
 	if (TransformMode == EBlenderTransformMode::Rotate || TransformMode == EBlenderTransformMode::Scale)
 	{
 		FVector2D PivotLocal;
-		if (Host.IsValid() && ProjectWorldToOverlayLocal(TransformViewportClient, PivotWorld, PivotLocal))
+		if (bHasSurfaceGeom && ProjectWorldToOverlayLocal(TransformViewportClient, PivotWorld, PivotLocal))
 		{
 			State.bHasTether = true;
 			State.PivotLocalPos = PivotLocal;
-			State.CursorLocalPos = Host->GetTickSpaceGeometry().AbsoluteToLocal(TransformLastScreenPos);
+			State.CursorLocalPos = SurfaceGeom.AbsoluteToLocal(TransformLastScreenPos);
 		}
 	}
 
@@ -2098,10 +3113,25 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 
 bool FBlenderViewModeInputProcessor::HandleMouseButtonDownEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent)
 {
-	// While in modal G/R/S transform: LMB confirms, RMB cancels
+	// While in modal G/R/S transform: LMB confirms (or confirms Snap Base when picking), RMB cancels
 	if (TransformMode != EBlenderTransformMode::None)
 	{
 		const FKey Button = MouseEvent.GetEffectingButton();
+		if (bPickingSnapBase)
+		{
+			if (Button == EKeys::LeftMouseButton)
+			{
+				ConfirmPickSnapBase(MouseEvent.GetScreenSpacePosition());
+				return true;
+			}
+			if (Button == EKeys::RightMouseButton)
+			{
+				CancelPickSnapBase();
+				return true;
+			}
+			return true;
+		}
+
 		if (Button == EKeys::LeftMouseButton)
 		{
 			ConfirmModalTransform();
@@ -2146,7 +3176,7 @@ bool FBlenderViewModeInputProcessor::HandleMouseMoveEvent(FSlateApplication& Sla
 
 	if (TransformMode != EBlenderTransformMode::None)
 	{
-		UpdateModalTransform(MouseEvent.GetScreenSpacePosition(), MouseEvent.IsShiftDown());
+		UpdateModalTransform(MouseEvent.GetScreenSpacePosition(), MouseEvent.IsShiftDown(), MouseEvent.IsControlDown());
 		return true;
 	}
 
@@ -2210,6 +3240,45 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		if (InKeyEvent.IsRepeat() && Key != EKeys::BackSpace)
 		{
 			return true;
+		}
+
+		// Sub-mode: Picking Snap Base / Temp Pivot (B key)
+		if (bPickingSnapBase)
+		{
+			if (Key == EKeys::Escape || (Settings && Settings->SnapBaseKey.IsValid() && Key == Settings->SnapBaseKey))
+			{
+				CancelPickSnapBase();
+				return true;
+			}
+			if (Key == EKeys::Enter || Key == EKeys::SpaceBar)
+			{
+				ConfirmPickSnapBase(SlateApp.GetCursorPos());
+				return true;
+			}
+			return true;
+		}
+
+		// Enter Snap Base / Temp Pivot picking (B key)
+		if (Settings && Settings->SnapBaseKey.IsValid() && Key == Settings->SnapBaseKey &&
+			!InKeyEvent.IsControlDown() && !InKeyEvent.IsAltDown() && !InKeyEvent.IsShiftDown())
+		{
+			BeginPickSnapBase(SlateApp.GetCursorPos());
+			return true;
+		}
+
+		// Holding Ctrl while Move + custom Snap Base immediately pauses target snap
+		if ((Key == EKeys::LeftControl || Key == EKeys::RightControl) &&
+			TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase)
+		{
+			bCtrlSnapPaused = true;
+			bHasActiveSnapTarget = false;
+			ActiveSnapTargetKind = EBlenderSnapKind::None;
+			if (NumericInput.IsEmpty())
+			{
+				ApplyModalTransformFromState(/*bFinalCommit=*/false);
+			}
+			RefreshOverlay();
+			return false;
 		}
 
 		// Confirm / Cancel
@@ -2331,10 +3400,30 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 
 bool FBlenderViewModeInputProcessor::HandleKeyUpEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent)
 {
+	const FKey Key = InKeyEvent.GetKey();
+
+	// Releasing Ctrl while Move + custom Snap Base immediately resumes target snapping
+	if (TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase && !bPickingSnapBase &&
+		(Key == EKeys::LeftControl || Key == EKeys::RightControl))
+	{
+		bCtrlSnapPaused = false;
+		if (NumericInput.IsEmpty() && IsEditorViewportValid(TransformViewportClient))
+		{
+			bHasActiveSnapTarget = ProbeSnapPoint(
+				TransformViewportClient,
+				SlateApp.GetCursorPos(),
+				/*bIgnoreDraggedTargets=*/true,
+				ActiveSnapTargetWorld,
+				ActiveSnapTargetKind);
+			ApplyModalTransformFromState(/*bFinalCommit=*/false);
+		}
+		RefreshOverlay();
+		return false;
+	}
+
 	// If Alt was released while Alt+LMB navigation was active, end navigation cleanly
 	if (ActiveNavMode != EBlenderNavMode::None && NavMouseButton == EKeys::LeftMouseButton)
 	{
-		const FKey Key = InKeyEvent.GetKey();
 		if (Key == EKeys::LeftAlt || Key == EKeys::RightAlt)
 		{
 			EndNavigation();
