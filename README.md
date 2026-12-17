@@ -11,7 +11,7 @@ Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewp
   - **Zoom (Dolly)**: `Alt + Ctrl + LMB` (vertical drag, inverted by default) / `Ctrl + MMB` / `Mouse Wheel`
 - **Modal Transforms** (Control Rig controls & Level Actors, with full Undo + Sequencer Auto-Key compatibility):
   - **`G` / `R` / `S`**: Free Move / Rotate / Scale without holding mouse buttons
-  - **`X` / `V` (Y) / `Z`**: Lock single axis (1st press Global → 2nd press Local → 3rd press Free; configurable in Editor Preferences)
+  - **`X` / `V` or `Y` / `Z`**: Lock single axis (1st press Global → 2nd press Local → 3rd press Free; both `V` and `Y` work for Y-axis out of the box, and every hotkey is customizable in **Edit → Editor Preferences → Plugins → Blender View Mode**)
   - **`Shift + X / V / Y / Z`**: Lock plane perpendicular to axis
   - **`C`**: Clear active axis constraint
   - **`B` (Set Snap Base / Temporary Pivot)**:

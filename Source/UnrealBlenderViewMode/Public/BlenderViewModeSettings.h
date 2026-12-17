@@ -29,9 +29,13 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "General")
 	bool bHideGizmoWhenEnabled = true;
 
-	/** Optional shortcut chord key (combined with Alt+Shift) or single key to toggle Blender View Mode. Default: None (use toolbar button). */
-	UPROPERTY(EditAnywhere, Config, Category = "General")
+	/** Optional shortcut key to toggle Blender View Mode from the viewport. Default: None (use toolbar button). */
+	UPROPERTY(EditAnywhere, Config, Category = "General|Keys")
 	FKey ToggleModeKey = EKeys::Invalid;
+
+	/** Optional shortcut key to toggle Hide Gizmo from the viewport. Default: None (use toolbar button). */
+	UPROPERTY(EditAnywhere, Config, Category = "General|Keys")
+	FKey ToggleHideGizmoKey = EKeys::Invalid;
 
 	// --- Navigation ---
 
@@ -59,6 +63,14 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
 	bool bInvertWheelZoom = false;
 
+	/** Invert horizontal orbit drag direction. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bInvertOrbitX = false;
+
+	/** Invert vertical orbit drag direction. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bInvertOrbitY = false;
+
 	/** Turntable orbit sensitivity in degrees per pixel. */
 	UPROPERTY(EditAnywhere, Config, Category = "Navigation", meta = (ClampMin = "0.05", ClampMax = "2.0"))
 	float OrbitSensitivity = 0.35f;
@@ -77,19 +89,35 @@ public:
 
 	// --- Modal Transform ---
 
-	/** Enable Blender-style modal G/R/S transform and Alt+G/R/S clear. */
+	/** Enable Blender-style modal Move / Rotate / Scale transforms. */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform")
 	bool bEnableModalTransforms = true;
+
+	/** Enable Alt + Move/Rotate/Scale to reset Location / Rotation / Scale. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform")
+	bool bEnableAltClearTransform = true;
+
+	/** Key to start modal Move (and Alt+MoveKey to clear location). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey MoveKey = EKeys::G;
+
+	/** Key to start modal Rotate (and Alt+RotateKey to clear rotation). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey RotateKey = EKeys::R;
+
+	/** Key to start modal Scale (and Alt+ScaleKey to clear scale). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey ScaleKey = EKeys::S;
 
 	/** Key to lock/toggle X axis during modal transform. */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
 	FKey AxisXKey = EKeys::X;
 
-	/** Key to lock/toggle Y axis during modal transform (default V, matching custom Blender keymap). */
+	/** Primary key to lock/toggle Y axis during modal transform (default V; SecondaryAxisYKey also accepts Y). */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
 	FKey AxisYKey = EKeys::V;
 
-	/** Secondary Y axis key accepted for plane locking (Shift+Y in addition to Shift+AxisYKey). */
+	/** Secondary Y axis key accepted for both single-axis and Shift+plane locking (clear to None if unused). */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
 	FKey SecondaryAxisYKey = EKeys::Y;
 
@@ -101,9 +129,21 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
 	FKey ClearConstraintKey = EKeys::C;
 
-	/** Key to pick a dynamic Snap Base / temporary Pivot during modal G/R/S transform (Blender Set Snap Base). */
+	/** Key to pick a dynamic Snap Base / temporary Pivot during modal transform (Blender Set Snap Base). */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
 	FKey SnapBaseKey = EKeys::B;
+
+	/** Primary keyboard key to confirm an active modal transform (LMB always confirms). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey ConfirmKey = EKeys::Enter;
+
+	/** Secondary keyboard key to confirm an active modal transform (clear to None if unused). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey SecondaryConfirmKey = EKeys::SpaceBar;
+
+	/** Keyboard key to cancel an active modal transform (RMB always cancels). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey CancelKey = EKeys::Escape;
 
 	/** Screen-space pixel radius within which vertices, edge centers, edges, and controls snap during B-key picking and Move target snapping. */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap", meta = (ClampMin = "6.0", ClampMax = "64.0"))

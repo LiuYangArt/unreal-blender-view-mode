@@ -858,8 +858,10 @@ void FBlenderViewModeInputProcessor::UpdateNavigation(const FPointerEvent& Mouse
 
 	if (ActiveNavMode == EBlenderNavMode::Orbit && bPerspective)
 	{
-		NavAccumYawDeg += Delta.X * static_cast<double>(Settings->OrbitSensitivity);
-		NavAccumPitchDeg -= Delta.Y * static_cast<double>(Settings->OrbitSensitivity);
+		const double SignX = Settings->bInvertOrbitX ? -1.0 : 1.0;
+		const double SignY = Settings->bInvertOrbitY ? -1.0 : 1.0;
+		NavAccumYawDeg += Delta.X * static_cast<double>(Settings->OrbitSensitivity) * SignX;
+		NavAccumPitchDeg -= Delta.Y * static_cast<double>(Settings->OrbitSensitivity) * SignY;
 
 		const double NewPitch = FMath::Clamp(static_cast<double>(NavInitialViewRot.Pitch) + NavAccumPitchDeg, -89.0, 89.0);
 		const double ClampedPitchDelta = NewPitch - static_cast<double>(NavInitialViewRot.Pitch);
@@ -2922,8 +2924,10 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	}
 
 	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
-	const FString YKeyName = Settings ? Settings->AxisYKey.GetFName().ToString() : TEXT("V");
-	const FString SnapBaseKeyName = Settings ? Settings->SnapBaseKey.GetFName().ToString() : TEXT("B");
+	const FString XKeyName = (Settings && Settings->AxisXKey.IsValid()) ? Settings->AxisXKey.GetFName().ToString() : TEXT("X");
+	const FString YKeyName = (Settings && Settings->AxisYKey.IsValid()) ? Settings->AxisYKey.GetFName().ToString() : TEXT("V");
+	const FString ZKeyName = (Settings && Settings->AxisZKey.IsValid()) ? Settings->AxisZKey.GetFName().ToString() : TEXT("Z");
+	const FString SnapBaseKeyName = (Settings && Settings->SnapBaseKey.IsValid()) ? Settings->SnapBaseKey.GetFName().ToString() : TEXT("B");
 	TSharedPtr<SEditorViewport> Host = TransformViewportClient->GetEditorViewportWidget();
 
 	// Special overlay layout while picking the Snap Base / Temporary Pivot (B key)
@@ -3051,14 +3055,14 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	if (TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase)
 	{
 		State.SubText = FString::Printf(
-			TEXT("X/%s(Y)/Z Axis · %s Repick Base · Hold Ctrl Pause Snap · LMB/Enter Confirm · RMB/Esc Cancel"),
-			*YKeyName, *SnapBaseKeyName);
+			TEXT("%s/%s(Y)/%s Axis · %s Repick Base · Hold Ctrl Pause Snap · LMB/Enter Confirm · RMB/Esc Cancel"),
+			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName);
 	}
 	else
 	{
 		State.SubText = FString::Printf(
-			TEXT("X/%s(Y)/Z Axis (2x Local) · %s %s · 0-9 Value · LMB/Enter Confirm · RMB/Esc Cancel"),
-			*YKeyName, *SnapBaseKeyName,
+			TEXT("%s/%s(Y)/%s Axis (2x Local) · %s %s · 0-9 Value · LMB/Enter Confirm · RMB/Esc Cancel"),
+			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName,
 			(TransformMode == EBlenderTransformMode::Translate) ? TEXT("Snap Base") : TEXT("Temp Pivot"));
 	}
 
@@ -3335,12 +3339,29 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 	const FKey Key = InKeyEvent.GetKey();
 	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
 
-	// Optional global toggle shortcut (works even when mode is currently off, outside text boxes)
-	if (Settings && Settings->ToggleModeKey.IsValid() && Key == Settings->ToggleModeKey && !InKeyEvent.IsRepeat())
+	auto MatchesKey = [&Key](const FKey& ConfiguredKey) -> bool
 	{
-		if (!IsTextInputFocused(SlateApp) && FindActiveViewportForKeyboard(SlateApp) != nullptr)
+		return ConfiguredKey.IsValid() && Key == ConfiguredKey;
+	};
+
+	const FKey MoveKey = Settings ? Settings->MoveKey : EKeys::G;
+	const FKey RotateKey = Settings ? Settings->RotateKey : EKeys::R;
+	const FKey ScaleKey = Settings ? Settings->ScaleKey : EKeys::S;
+	const FKey ConfirmKey = Settings ? Settings->ConfirmKey : EKeys::Enter;
+	const FKey SecondaryConfirmKey = Settings ? Settings->SecondaryConfirmKey : EKeys::SpaceBar;
+	const FKey CancelKey = Settings ? Settings->CancelKey : EKeys::Escape;
+
+	// Optional global toggle shortcuts (work outside text boxes)
+	if (Settings && !InKeyEvent.IsRepeat() && !IsTextInputFocused(SlateApp))
+	{
+		if (MatchesKey(Settings->ToggleModeKey) && FindActiveViewportForKeyboard(SlateApp) != nullptr)
 		{
 			Module.ToggleBlenderMode();
+			return true;
+		}
+		if (MatchesKey(Settings->ToggleHideGizmoKey) && FindActiveViewportForKeyboard(SlateApp) != nullptr)
+		{
+			Module.ToggleHideGizmo();
 			return true;
 		}
 	}
@@ -3356,12 +3377,12 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		// Sub-mode: Picking Snap Base / Temp Pivot (B key)
 		if (bPickingSnapBase)
 		{
-			if (Key == EKeys::Escape || (Settings && Settings->SnapBaseKey.IsValid() && Key == Settings->SnapBaseKey))
+			if (MatchesKey(CancelKey) || (Settings && MatchesKey(Settings->SnapBaseKey)))
 			{
 				CancelPickSnapBase();
 				return true;
 			}
-			if (Key == EKeys::Enter || Key == EKeys::SpaceBar)
+			if (MatchesKey(ConfirmKey) || MatchesKey(SecondaryConfirmKey))
 			{
 				ConfirmPickSnapBase(SlateApp.GetCursorPos());
 				return true;
@@ -3370,7 +3391,7 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		}
 
 		// Enter Snap Base / Temp Pivot picking (B key)
-		if (Settings && Settings->SnapBaseKey.IsValid() && Key == Settings->SnapBaseKey &&
+		if (Settings && MatchesKey(Settings->SnapBaseKey) &&
 			!InKeyEvent.IsControlDown() && !InKeyEvent.IsAltDown() && !InKeyEvent.IsShiftDown())
 		{
 			BeginPickSnapBase(SlateApp.GetCursorPos());
@@ -3393,12 +3414,12 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		}
 
 		// Confirm / Cancel
-		if (Key == EKeys::Enter || Key == EKeys::SpaceBar)
+		if (MatchesKey(ConfirmKey) || MatchesKey(SecondaryConfirmKey))
 		{
 			ConfirmModalTransform();
 			return true;
 		}
-		if (Key == EKeys::Escape)
+		if (MatchesKey(CancelKey))
 		{
 			CancelModalTransform();
 			return true;
@@ -3410,38 +3431,38 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 			return true;
 		}
 
-		// Axis & Plane constraints (X / V(Y) / Z + Shift plane lock + C clear)
+		// Axis & Plane constraints (AxisX / AxisY or SecondaryAxisY / AxisZ + Shift plane lock + ClearConstraint)
 		if (Settings && !InKeyEvent.IsControlDown() && !InKeyEvent.IsAltDown())
 		{
 			const bool bShift = InKeyEvent.IsShiftDown();
-			if (Key == Settings->AxisXKey)
+			if (MatchesKey(Settings->AxisXKey))
 			{
 				ToggleAxisConstraint(EBlenderAxisConstraint::AxisX, bShift);
 				return true;
 			}
-			if (Key == Settings->AxisYKey || (bShift && Settings->SecondaryAxisYKey.IsValid() && Key == Settings->SecondaryAxisYKey))
+			if (MatchesKey(Settings->AxisYKey) || MatchesKey(Settings->SecondaryAxisYKey))
 			{
 				ToggleAxisConstraint(EBlenderAxisConstraint::AxisY, bShift);
 				return true;
 			}
-			if (Key == Settings->AxisZKey)
+			if (MatchesKey(Settings->AxisZKey))
 			{
 				ToggleAxisConstraint(EBlenderAxisConstraint::AxisZ, bShift);
 				return true;
 			}
-			if (Settings->ClearConstraintKey.IsValid() && Key == Settings->ClearConstraintKey && !bShift)
+			if (MatchesKey(Settings->ClearConstraintKey) && !bShift)
 			{
 				ClearAxisConstraint();
 				return true;
 			}
 		}
 
-		// Switch modal mode on the fly (G / R / S)
+		// Switch modal mode on the fly (MoveKey / RotateKey / ScaleKey)
 		if (!InKeyEvent.IsControlDown() && !InKeyEvent.IsAltDown() && !InKeyEvent.IsShiftDown())
 		{
-			if (Key == EKeys::G) { SwitchModalTransformMode(EBlenderTransformMode::Translate); return true; }
-			if (Key == EKeys::R) { SwitchModalTransformMode(EBlenderTransformMode::Rotate); return true; }
-			if (Key == EKeys::S) { SwitchModalTransformMode(EBlenderTransformMode::Scale); return true; }
+			if (MatchesKey(MoveKey))   { SwitchModalTransformMode(EBlenderTransformMode::Translate); return true; }
+			if (MatchesKey(RotateKey)) { SwitchModalTransformMode(EBlenderTransformMode::Rotate); return true; }
+			if (MatchesKey(ScaleKey))  { SwitchModalTransformMode(EBlenderTransformMode::Scale); return true; }
 		}
 
 		// Allow modifier keys to pass through so Shift precision stays tracked cleanly
@@ -3471,15 +3492,16 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 	const bool bCtrl = InKeyEvent.IsControlDown();
 	const bool bShift = InKeyEvent.IsShiftDown();
 
-	// Alt + G / R / S -> Clear Location / Rotation / Scale
-	if (bAlt && !bCtrl && !bShift && (Key == EKeys::G || Key == EKeys::R || Key == EKeys::S))
+	// Alt + Move/Rotate/Scale -> Clear Location / Rotation / Scale
+	if (Settings->bEnableAltClearTransform && bAlt && !bCtrl && !bShift &&
+		(MatchesKey(MoveKey) || MatchesKey(RotateKey) || MatchesKey(ScaleKey)))
 	{
 		FEditorViewportClient* VC = FindActiveViewportForKeyboard(SlateApp);
 		if (VC && IsModeEffectivelyActive(VC))
 		{
 			EBlenderTransformMode ClearMode = EBlenderTransformMode::Translate;
-			if (Key == EKeys::R) ClearMode = EBlenderTransformMode::Rotate;
-			else if (Key == EKeys::S) ClearMode = EBlenderTransformMode::Scale;
+			if (MatchesKey(RotateKey)) ClearMode = EBlenderTransformMode::Rotate;
+			else if (MatchesKey(ScaleKey)) ClearMode = EBlenderTransformMode::Scale;
 
 			if (ExecuteClearTransform(VC, ClearMode))
 			{
@@ -3489,15 +3511,16 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		return false;
 	}
 
-	// Plain G / R / S -> Start Modal Transform
-	if (!bAlt && !bCtrl && !bShift && (Key == EKeys::G || Key == EKeys::R || Key == EKeys::S))
+	// Plain Move/Rotate/Scale -> Start Modal Transform
+	if (!bAlt && !bCtrl && !bShift &&
+		(MatchesKey(MoveKey) || MatchesKey(RotateKey) || MatchesKey(ScaleKey)))
 	{
 		FEditorViewportClient* VC = FindActiveViewportForKeyboard(SlateApp);
 		if (VC && IsModeEffectivelyActive(VC))
 		{
 			EBlenderTransformMode TargetMode = EBlenderTransformMode::Translate;
-			if (Key == EKeys::R) TargetMode = EBlenderTransformMode::Rotate;
-			else if (Key == EKeys::S) TargetMode = EBlenderTransformMode::Scale;
+			if (MatchesKey(RotateKey)) TargetMode = EBlenderTransformMode::Rotate;
+			else if (MatchesKey(ScaleKey)) TargetMode = EBlenderTransformMode::Scale;
 
 			if (BeginModalTransform(VC, TargetMode, SlateApp.GetCursorPos()))
 			{
