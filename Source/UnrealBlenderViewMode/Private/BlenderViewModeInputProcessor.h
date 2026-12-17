@@ -6,6 +6,7 @@
 
 class AActor;
 class FControlRigEditMode;
+class FEditorModeTools;
 class FEditorViewportClient;
 class FUnrealBlenderViewModeModule;
 class SBlenderViewportOverlay;
@@ -67,6 +68,8 @@ public:
 	virtual const TCHAR* GetDebugName() const override { return TEXT("BlenderViewModeInputProcessor"); }
 
 	void CancelActiveOperations();
+	void SyncGizmoVisibility();
+	void RestoreAllHiddenGizmos();
 
 private:
 	struct FControlSnapshot
@@ -77,6 +80,7 @@ private:
 		FTransform InitialLocalTransform = FTransform::Identity;
 		FTransform InitialRigGlobalTransform = FTransform::Identity;
 		FTransform InitialWorldTransform = FTransform::Identity;
+		FVector InitialEulerAngles = FVector::ZeroVector;
 		ERigControlType ControlType = ERigControlType::EulerTransform;
 	};
 
@@ -186,4 +190,8 @@ private:
 	// Viewport Overlay
 	TWeakPtr<SEditorViewport> OverlayHostViewport;
 	TSharedPtr<SBlenderViewportOverlay> OverlayWidget;
+
+	// Tracked hidden gizmos (for clean restore on toggle-off / shutdown)
+	TSet<FEditorViewportClient*> HiddenGizmoViewports;
+	TSet<FEditorModeTools*> HiddenGizmoModeTools;
 };

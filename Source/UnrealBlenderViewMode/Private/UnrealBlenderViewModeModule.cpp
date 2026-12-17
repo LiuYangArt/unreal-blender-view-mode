@@ -86,9 +86,13 @@ void FUnrealBlenderViewModeModule::SetBlenderModeEnabled(bool bEnable)
 	}
 
 	bBlenderModeEnabled = bEnable;
-	if (!bBlenderModeEnabled && InputProcessor.IsValid())
+	if (InputProcessor.IsValid())
 	{
-		InputProcessor->CancelActiveOperations();
+		if (!bBlenderModeEnabled)
+		{
+			InputProcessor->CancelActiveOperations();
+		}
+		InputProcessor->SyncGizmoVisibility();
 	}
 
 	UE_LOG(LogUnrealBlenderViewMode, Log, TEXT("Blender View Mode %s."),
@@ -98,6 +102,34 @@ void FUnrealBlenderViewModeModule::SetBlenderModeEnabled(bool bEnable)
 void FUnrealBlenderViewModeModule::ToggleBlenderMode()
 {
 	SetBlenderModeEnabled(!bBlenderModeEnabled);
+}
+
+bool FUnrealBlenderViewModeModule::IsHideGizmoEnabled() const
+{
+	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
+	return Settings ? Settings->bHideGizmoWhenEnabled : false;
+}
+
+void FUnrealBlenderViewModeModule::SetHideGizmoEnabled(bool bHide)
+{
+	if (UBlenderViewModeSettings* Settings = GetMutableDefault<UBlenderViewModeSettings>())
+	{
+		if (Settings->bHideGizmoWhenEnabled != bHide)
+		{
+			Settings->bHideGizmoWhenEnabled = bHide;
+			Settings->SaveConfig();
+		}
+	}
+
+	if (InputProcessor.IsValid())
+	{
+		InputProcessor->SyncGizmoVisibility();
+	}
+}
+
+void FUnrealBlenderViewModeModule::ToggleHideGizmo()
+{
+	SetHideGizmoEnabled(!IsHideGizmoEnabled());
 }
 
 void FUnrealBlenderViewModeModule::RegisterMenus()
@@ -141,6 +173,22 @@ void FUnrealBlenderViewModeModule::ExtendViewportToolbar(FName MenuName)
 
 	ToggleEntry.InsertPosition = FToolMenuInsert(NAME_None, EToolMenuInsertType::Last);
 	Section.AddEntry(ToggleEntry);
+
+	FToolMenuEntry HideGizmoEntry = FToolMenuEntry::InitToolBarButton(
+		TEXT("UnrealBlenderViewModeHideGizmo"),
+		FUIAction(
+			FExecuteAction::CreateRaw(this, &FUnrealBlenderViewModeModule::ToggleHideGizmo),
+			FCanExecuteAction(),
+			FIsActionChecked::CreateRaw(this, &FUnrealBlenderViewModeModule::IsHideGizmoEnabled)),
+		LOCTEXT("HideGizmoLabel", "Hide Gizmo"),
+		LOCTEXT("HideGizmoTooltip",
+			"Hide the UE transform gizmo while Blender View Mode is active.\n"
+			"Keeps Control Rig shapes visible and selectable; automatically restores the gizmo when Blender Mode is turned off."),
+		FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.Hidden")),
+		EUserInterfaceActionType::ToggleButton);
+
+	HideGizmoEntry.InsertPosition = FToolMenuInsert(TEXT("UnrealBlenderViewModeToggle"), EToolMenuInsertType::After);
+	Section.AddEntry(HideGizmoEntry);
 }
 
 #undef LOCTEXT_NAMESPACE

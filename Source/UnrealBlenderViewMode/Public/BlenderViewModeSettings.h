@@ -25,6 +25,10 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "General")
 	bool bOnlyActiveInAnimationMode = false;
 
+	/** Hide the UE transform gizmo while Blender View Mode is active (keeps Control Rig shapes visible and selectable). */
+	UPROPERTY(EditAnywhere, Config, Category = "General")
+	bool bHideGizmoWhenEnabled = true;
+
 	/** Optional shortcut chord key (combined with Alt+Shift) or single key to toggle Blender View Mode. Default: None (use toolbar button). */
 	UPROPERTY(EditAnywhere, Config, Category = "General")
 	FKey ToggleModeKey = EKeys::Invalid;

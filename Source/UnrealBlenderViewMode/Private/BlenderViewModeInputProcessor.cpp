@@ -18,6 +18,7 @@
 #include "IControlRigObjectBinding.h"
 #include "LevelEditorViewport.h"
 #include "Rigs/RigHierarchy.h"
+#include "Units/Execution/RigUnit_BeginExecution.h"
 #include "SceneView.h"
 #include "SEditorViewport.h"
 #include "ScopedTransaction.h"
@@ -130,10 +131,14 @@ FBlenderViewModeInputProcessor::FBlenderViewModeInputProcessor(FUnrealBlenderVie
 FBlenderViewModeInputProcessor::~FBlenderViewModeInputProcessor()
 {
 	CancelActiveOperations();
+	RestoreAllHiddenGizmos();
 }
 
 void FBlenderViewModeInputProcessor::Tick(const float DeltaTime, FSlateApplication& SlateApp, TSharedRef<ICursor> Cursor)
 {
+	// Keep gizmo visibility synchronized across active viewports and mode changes
+	SyncGizmoVisibility();
+
 	// Safety cleanup if a viewport closes or PIE starts while an operation is active
 	if (ActiveNavMode != EBlenderNavMode::None)
 	{
@@ -150,6 +155,143 @@ void FBlenderViewModeInputProcessor::Tick(const float DeltaTime, FSlateApplicati
 			CancelModalTransform();
 		}
 	}
+}
+
+void FBlenderViewModeInputProcessor::SyncGizmoVisibility()
+{
+	if (!GEditor)
+	{
+		return;
+	}
+
+	const bool bWantHideGlobally = Module.IsBlenderModeEnabled() && Module.IsHideGizmoEnabled();
+	if (!bWantHideGlobally)
+	{
+		if (!HiddenGizmoViewports.IsEmpty() || !HiddenGizmoModeTools.IsEmpty())
+		{
+			RestoreAllHiddenGizmos();
+		}
+		return;
+	}
+
+	const TArray<FEditorViewportClient*>& AllClients = GEditor->GetAllViewportClients();
+
+	// Prune destroyed viewports from tracking sets
+	for (auto It = HiddenGizmoViewports.CreateIterator(); It; ++It)
+	{
+		if (!AllClients.Contains(*It))
+		{
+			It.RemoveCurrent();
+		}
+	}
+
+	TSet<FEditorModeTools*> ValidModeTools;
+	for (FEditorViewportClient* VC : AllClients)
+	{
+		if (!IsEditorViewportValid(VC))
+		{
+			continue;
+		}
+		if (FEditorModeTools* ModeTools = VC->GetModeTools())
+		{
+			ValidModeTools.Add(ModeTools);
+		}
+	}
+	for (auto It = HiddenGizmoModeTools.CreateIterator(); It; ++It)
+	{
+		if (!ValidModeTools.Contains(*It))
+		{
+			It.RemoveCurrent();
+		}
+	}
+
+	// Hide gizmos on all effectively active viewports; restore on inactive ones (e.g. when bOnlyActiveInAnimationMode)
+	for (FEditorViewportClient* VC : AllClients)
+	{
+		if (!IsEditorViewportValid(VC))
+		{
+			continue;
+		}
+
+		const bool bShouldHideThis = IsModeEffectivelyActive(VC);
+		FEditorModeTools* ModeTools = VC->GetModeTools();
+
+		if (bShouldHideThis)
+		{
+			bool bChanged = false;
+			if (VC->GetShowWidget())
+			{
+				VC->ShowWidget(false);
+				bChanged = true;
+			}
+			HiddenGizmoViewports.Add(VC);
+
+			if (ModeTools)
+			{
+				if (ModeTools->GetShowWidget())
+				{
+					ModeTools->SetShowWidget(false);
+					bChanged = true;
+				}
+				HiddenGizmoModeTools.Add(ModeTools);
+			}
+
+			if (bChanged)
+			{
+				VC->Invalidate(false, false);
+			}
+		}
+		else if (HiddenGizmoViewports.Contains(VC))
+		{
+			VC->ShowWidget(true);
+			HiddenGizmoViewports.Remove(VC);
+			if (ModeTools && HiddenGizmoModeTools.Contains(ModeTools))
+			{
+				ModeTools->SetShowWidget(true);
+				HiddenGizmoModeTools.Remove(ModeTools);
+			}
+			VC->Invalidate(false, false);
+		}
+	}
+}
+
+void FBlenderViewModeInputProcessor::RestoreAllHiddenGizmos()
+{
+	if (!GEditor)
+	{
+		HiddenGizmoViewports.Reset();
+		HiddenGizmoModeTools.Reset();
+		return;
+	}
+
+	const TArray<FEditorViewportClient*>& AllClients = GEditor->GetAllViewportClients();
+
+	for (FEditorViewportClient* VC : HiddenGizmoViewports)
+	{
+		if (AllClients.Contains(VC) && VC)
+		{
+			VC->ShowWidget(true);
+			if (FEditorModeTools* ModeTools = VC->GetModeTools())
+			{
+				ModeTools->SetShowWidget(true);
+				HiddenGizmoModeTools.Remove(ModeTools);
+			}
+			VC->Invalidate(false, false);
+		}
+	}
+
+	// Restore any remaining tracked ModeTools if their viewport still exists
+	for (FEditorViewportClient* VC : AllClients)
+	{
+		if (VC && VC->GetModeTools() && HiddenGizmoModeTools.Contains(VC->GetModeTools()))
+		{
+			VC->GetModeTools()->SetShowWidget(true);
+			VC->Invalidate(false, false);
+		}
+	}
+
+	HiddenGizmoViewports.Reset();
+	HiddenGizmoModeTools.Reset();
 }
 
 void FBlenderViewModeInputProcessor::CancelActiveOperations()
@@ -773,6 +915,7 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 				Snap.InitialLocalTransform = Rig->GetControlLocalTransform(Key.Name);
 				Snap.InitialRigGlobalTransform = Rig->GetControlGlobalTransform(Key.Name);
 				Snap.InitialWorldTransform = Snap.InitialRigGlobalTransform * ComponentTransform;
+				Snap.InitialEulerAngles = Rig->GetControlSpecifiedEulerAngle(ControlElem);
 				Snap.ControlType = Rig->GetHierarchy()->GetControlSettingsTopology(ControlElem).ControlType;
 
 				ControlSnapshots.Add(MoveTemp(Snap));
@@ -1379,8 +1522,25 @@ void FBlenderViewModeInputProcessor::ApplyModalTransformFromState(bool bFinalCom
 	if (!ControlSnapshots.IsEmpty())
 	{
 		TSet<UControlRig*> DirtyRigs;
-		// Only trigger Sequencer auto-key on final commit; keep drag preview key-free so canceling never leaves stray keys
-		const FRigControlModifiedContext Context(bFinalCommit ? EControlRigSetKey::DoNotCare : EControlRigSetKey::Never);
+
+		// Only trigger Sequencer auto-key on final commit; keep drag preview key-free so canceling never leaves stray keys.
+		// IMPORTANT: pass bFixEulerFlips = true so ControlElement->PreferredEulerAngles updates in sync;
+		// Sequencer reads GetControlSpecifiedEulerAngle() when writing Rotation keyframes!
+		FRigControlModifiedContext Context(bFinalCommit ? EControlRigSetKey::DoNotCare : EControlRigSetKey::Never);
+		Context.EventName = FRigUnit_BeginExecution::EventName;
+		Context.bConstraintUpdate = true;
+		if (TransformMode == EBlenderTransformMode::Translate)
+		{
+			Context.KeyMask = static_cast<uint32>(EControlRigContextChannelToKey::Translation);
+		}
+		else if (TransformMode == EBlenderTransformMode::Rotate)
+		{
+			Context.KeyMask = static_cast<uint32>(EControlRigContextChannelToKey::Rotation);
+		}
+		else if (TransformMode == EBlenderTransformMode::Scale)
+		{
+			Context.KeyMask = static_cast<uint32>(EControlRigContextChannelToKey::Scale);
+		}
 
 		for (const FControlSnapshot& Snap : ControlSnapshots)
 		{
@@ -1399,7 +1559,8 @@ void FBlenderViewModeInputProcessor::ApplyModalTransformFromState(bool bFinalCom
 				/*bNotify=*/true,
 				Context,
 				/*bSetupUndo=*/bFinalCommit,
-				/*bPrintPythonCommands=*/false);
+				/*bPrintPythonCommands=*/false,
+				/*bFixEulerFlips=*/true);
 
 			DirtyRigs.Add(Rig);
 		}
@@ -1493,7 +1654,14 @@ void FBlenderViewModeInputProcessor::CancelModalTransform()
 					/*bNotify=*/true,
 					CancelContext,
 					/*bSetupUndo=*/false,
-					/*bPrintPythonCommands=*/false);
+					/*bFixEulerFlips=*/true);
+				if (URigHierarchy* Hierarchy = Rig->GetHierarchy())
+				{
+					if (FRigControlElement* ControlElem = Rig->FindControl(Snap.Key.Name))
+					{
+						Hierarchy->SetControlSpecifiedEulerAngle(ControlElem, Snap.InitialEulerAngles);
+					}
+				}
 				DirtyRigs.Add(Rig);
 			}
 		}
@@ -1578,7 +1746,20 @@ bool FBlenderViewModeInputProcessor::ExecuteClearTransform(FEditorViewportClient
 		const TArray<UControlRig*> ActiveRigs = ControlRigEditMode->GetControlRigsArray(/*bIsVisible=*/true);
 		bool bAnyCleared = false;
 		FScopedTransaction Transaction(TxText);
-		const FRigControlModifiedContext Context(EControlRigSetKey::DoNotCare);
+		FRigControlModifiedContext Context(EControlRigSetKey::DoNotCare);
+		Context.EventName = FRigUnit_BeginExecution::EventName;
+		if (ClearMode == EBlenderTransformMode::Translate)
+		{
+			Context.KeyMask = static_cast<uint32>(EControlRigContextChannelToKey::Translation);
+		}
+		else if (ClearMode == EBlenderTransformMode::Rotate)
+		{
+			Context.KeyMask = static_cast<uint32>(EControlRigContextChannelToKey::Rotation);
+		}
+		else if (ClearMode == EBlenderTransformMode::Scale)
+		{
+			Context.KeyMask = static_cast<uint32>(EControlRigContextChannelToKey::Scale);
+		}
 
 		for (UControlRig* Rig : ActiveRigs)
 		{
@@ -1622,7 +1803,7 @@ bool FBlenderViewModeInputProcessor::ExecuteClearTransform(FEditorViewportClient
 					NewLocal.SetScale3D(InitialLocal.GetScale3D());
 				}
 
-				Rig->SetControlLocalTransform(Key.Name, NewLocal, /*bNotify=*/true, Context, /*bSetupUndo=*/true, /*bPrintPythonCommands=*/false);
+				Rig->SetControlLocalTransform(Key.Name, NewLocal, /*bNotify=*/true, Context, /*bSetupUndo=*/true, /*bFixEulerFlips=*/true);
 				bAnyCleared = true;
 			}
 

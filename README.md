@@ -4,7 +4,7 @@ Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewp
 
 ## Features (Phase 1)
 
-- **Toolbar Toggle**: One-click `Blender` toggle button on Level Viewport (`LevelEditor.ViewportToolbar`) and Persona Animation Viewport (`AnimationEditor.ViewportToolbar`). When toggled off, 100% native UE controls are restored.
+- **Toolbar Toggle**: One-click `Blender` toggle button and `Hide Gizmo` toggle button on Level Viewport (`LevelEditor.ViewportToolbar`) and Persona Animation Viewport (`AnimationEditor.ViewportToolbar`). When toggled off, 100% native UE controls and transform gizmo are restored.
 - **Viewport Navigation** (matches Blender Turntable + Auto Depth + Emulate 3-Button Alt):
   - **Orbit (Turntable)**: `Alt + LMB` or `MMB`
   - **Pan**: `Alt + Shift + LMB` or `Shift + MMB`

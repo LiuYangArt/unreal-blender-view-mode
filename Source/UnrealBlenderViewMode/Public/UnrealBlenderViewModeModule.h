@@ -19,6 +19,10 @@ public:
 	void SetBlenderModeEnabled(bool bEnable);
 	void ToggleBlenderMode();
 
+	bool IsHideGizmoEnabled() const;
+	void SetHideGizmoEnabled(bool bHide);
+	void ToggleHideGizmo();
+
 private:
 	void RegisterMenus();
 	void ExtendViewportToolbar(FName MenuName);
