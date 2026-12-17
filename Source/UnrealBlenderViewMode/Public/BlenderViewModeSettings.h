@@ -1,0 +1,107 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Engine/DeveloperSettings.h"
+#include "InputCoreTypes.h"
+#include "BlenderViewModeSettings.generated.h"
+
+UCLASS(Config = EditorPerProjectUserSettings, DefaultConfig, meta = (DisplayName = "Blender View Mode"))
+class UNREALBLENDERVIEWMODE_API UBlenderViewModeSettings : public UDeveloperSettings
+{
+	GENERATED_BODY()
+
+public:
+	UBlenderViewModeSettings();
+
+	virtual FName GetContainerName() const override { return TEXT("Editor"); }
+	virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
+	virtual FName GetSectionName() const override { return TEXT("BlenderViewMode"); }
+
+	/** Whether Blender View Mode starts enabled when the editor launches. */
+	UPROPERTY(EditAnywhere, Config, Category = "General")
+	bool bEnabledByDefault = false;
+
+	/** If true, Blender View Mode only intercepts input while Animation Mode (Control Rig) is active. */
+	UPROPERTY(EditAnywhere, Config, Category = "General")
+	bool bOnlyActiveInAnimationMode = false;
+
+	/** Optional shortcut chord key (combined with Alt+Shift) or single key to toggle Blender View Mode. Default: None (use toolbar button). */
+	UPROPERTY(EditAnywhere, Config, Category = "General")
+	FKey ToggleModeKey = EKeys::Invalid;
+
+	// --- Navigation ---
+
+	/** Enable Blender-style viewport navigation (Orbit / Pan / Zoom). */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bEnableBlenderNavigation = true;
+
+	/** Emulate 3-Button Mouse with Alt: Alt+LMB Orbit, Alt+Shift+LMB Pan, Alt+Ctrl+LMB Zoom. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bEmulate3ButtonMouseWithAlt = true;
+
+	/** Also support standard Middle Mouse navigation: MMB Orbit, Shift+MMB Pan, Ctrl+MMB Zoom. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bEnableMiddleMouseNavigation = true;
+
+	/** Probe scene geometry under the cursor on navigation start (Blender Auto Depth). */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bAutoDepth = true;
+
+	/** Invert vertical mouse drag direction for Ctrl+Drag dolly zoom (true = drag down zooms in, matching Blender Invert Mouse Zoom). */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bInvertMouseZoom = true;
+
+	/** Invert mouse wheel zoom direction. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation")
+	bool bInvertWheelZoom = false;
+
+	/** Turntable orbit sensitivity in degrees per pixel. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation", meta = (ClampMin = "0.05", ClampMax = "2.0"))
+	float OrbitSensitivity = 0.35f;
+
+	/** Pan speed multiplier. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation", meta = (ClampMin = "0.1", ClampMax = "5.0"))
+	float PanSensitivity = 1.0f;
+
+	/** Drag zoom speed multiplier. */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation", meta = (ClampMin = "0.001", ClampMax = "0.05"))
+	float DragZoomSensitivity = 0.008f;
+
+	/** Mouse wheel zoom step factor (percentage closer/farther per notch). */
+	UPROPERTY(EditAnywhere, Config, Category = "Navigation", meta = (ClampMin = "0.02", ClampMax = "0.5"))
+	float WheelZoomStep = 0.14f;
+
+	// --- Modal Transform ---
+
+	/** Enable Blender-style modal G/R/S transform and Alt+G/R/S clear. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform")
+	bool bEnableModalTransforms = true;
+
+	/** Key to lock/toggle X axis during modal transform. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey AxisXKey = EKeys::X;
+
+	/** Key to lock/toggle Y axis during modal transform (default V, matching custom Blender keymap). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey AxisYKey = EKeys::V;
+
+	/** Secondary Y axis key accepted for plane locking (Shift+Y in addition to Shift+AxisYKey). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey SecondaryAxisYKey = EKeys::Y;
+
+	/** Key to lock/toggle Z axis during modal transform. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey AxisZKey = EKeys::Z;
+
+	/** Key to clear active axis constraint during modal transform. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Keys")
+	FKey ClearConstraintKey = EKeys::C;
+
+	/** Precision multiplier when holding Shift during modal transform. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform", meta = (ClampMin = "0.01", ClampMax = "0.5"))
+	float PrecisionMultiplier = 0.1f;
+
+	/** Show 3D axis guide lines and transform status HUD in the viewport during modal transforms. */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform")
+	bool bShowTransformHUD = true;
+};

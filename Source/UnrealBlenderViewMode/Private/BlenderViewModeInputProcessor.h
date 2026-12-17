@@ -1,0 +1,189 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Framework/Application/IInputProcessor.h"
+#include "Rigs/RigHierarchyDefines.h"
+
+class AActor;
+class FControlRigEditMode;
+class FEditorViewportClient;
+class FUnrealBlenderViewModeModule;
+class SBlenderViewportOverlay;
+class SEditorViewport;
+class UControlRig;
+class USceneComponent;
+class FControlRigInteractionScope;
+
+enum class EBlenderNavMode : uint8
+{
+	None,
+	Orbit,
+	Pan,
+	Zoom
+};
+
+enum class EBlenderTransformMode : uint8
+{
+	None,
+	Translate,
+	Rotate,
+	Scale
+};
+
+enum class EBlenderAxisConstraint : uint8
+{
+	None,
+	AxisX,
+	AxisY,
+	AxisZ,
+	PlaneYZ, // Shift+X (exclude X)
+	PlaneXZ, // Shift+V / Shift+Y (exclude Y)
+	PlaneXY  // Shift+Z (exclude Z)
+};
+
+enum class EBlenderConstraintSpace : uint8
+{
+	Global,
+	Local
+};
+
+class FBlenderViewModeInputProcessor : public IInputProcessor
+{
+public:
+	explicit FBlenderViewModeInputProcessor(FUnrealBlenderViewModeModule& InModule);
+	virtual ~FBlenderViewModeInputProcessor() override;
+
+	// IInputProcessor interface
+	virtual void Tick(const float DeltaTime, FSlateApplication& SlateApp, TSharedRef<ICursor> Cursor) override;
+	virtual bool HandleKeyDownEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent) override;
+	virtual bool HandleKeyUpEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent) override;
+	virtual bool HandleMouseMoveEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent) override;
+	virtual bool HandleMouseButtonDownEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent) override;
+	virtual bool HandleMouseButtonUpEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent) override;
+	virtual bool HandleMouseWheelOrGestureEvent(
+		FSlateApplication& SlateApp,
+		const FPointerEvent& InWheelEvent,
+		const FPointerEvent* InGestureEvent) override;
+	virtual const TCHAR* GetDebugName() const override { return TEXT("BlenderViewModeInputProcessor"); }
+
+	void CancelActiveOperations();
+
+private:
+	struct FControlSnapshot
+	{
+		TWeakObjectPtr<UControlRig> Rig;
+		FRigElementKey Key;
+		FTransform ComponentTransform = FTransform::Identity;
+		FTransform InitialLocalTransform = FTransform::Identity;
+		FTransform InitialRigGlobalTransform = FTransform::Identity;
+		FTransform InitialWorldTransform = FTransform::Identity;
+		ERigControlType ControlType = ERigControlType::EulerTransform;
+	};
+
+	struct FActorSnapshot
+	{
+		TWeakObjectPtr<AActor> Actor;
+		FTransform InitialWorldTransform = FTransform::Identity;
+	};
+
+	struct FComponentSnapshot
+	{
+		TWeakObjectPtr<USceneComponent> Component;
+		FTransform InitialWorldTransform = FTransform::Identity;
+	};
+
+	// --- Context & Viewport helpers ---
+	bool IsModeEffectivelyActive(FEditorViewportClient* ViewportClient) const;
+	bool IsTextInputFocused(FSlateApplication& SlateApp) const;
+	bool IsEditorViewportValid(FEditorViewportClient* VC) const;
+	FEditorViewportClient* FindViewportUnderCursor(FSlateApplication& SlateApp, const FVector2D& ScreenPos, bool bRequireViewportSurface) const;
+	FEditorViewportClient* FindActiveViewportForKeyboard(FSlateApplication& SlateApp) const;
+	bool IsControlRigModeActive(FEditorViewportClient* VC, FControlRigEditMode** OutEditMode = nullptr) const;
+
+	// --- Projection & Auto Depth ---
+	bool ScreenToViewportPixel(FEditorViewportClient* VC, const FVector2D& ScreenPos, FVector2D& OutPixelPos) const;
+	bool DeprojectViewportPixel(FEditorViewportClient* VC, const FVector2D& PixelPos, FVector& OutOrigin, FVector& OutDir) const;
+	bool ProjectWorldToOverlayLocal(FEditorViewportClient* VC, const FVector& WorldPos, FVector2D& OutLocalPos) const;
+	FVector ResolveAutoDepthPivot(FEditorViewportClient* VC, const FVector2D& ScreenPos) const;
+
+	// --- Navigation ---
+	EBlenderNavMode DetermineNavMode(const FPointerEvent& MouseEvent, bool bFromButtonDown) const;
+	void BeginNavigation(FEditorViewportClient* VC, EBlenderNavMode Mode, const FPointerEvent& MouseEvent);
+	void UpdateNavigation(const FPointerEvent& MouseEvent);
+	void EndNavigation();
+	void ApplyWheelZoom(FEditorViewportClient* VC, const FPointerEvent& WheelEvent);
+
+	// --- Modal Transform ---
+	bool BeginModalTransform(FEditorViewportClient* VC, EBlenderTransformMode Mode, const FVector2D& CursorScreenPos);
+	void SwitchModalTransformMode(EBlenderTransformMode NewMode);
+	void ToggleAxisConstraint(EBlenderAxisConstraint SingleAxis, bool bPlaneLock);
+	void ClearAxisConstraint();
+	bool TryHandleNumericKey(const FKey& Key);
+	void UpdateModalTransform(const FVector2D& CursorScreenPos, bool bShiftHeld);
+	void ApplyModalTransformFromState(bool bFinalCommit);
+	void ConfirmModalTransform();
+	void CancelModalTransform();
+
+	// --- Clear Transform (Alt+G/R/S) ---
+	bool ExecuteClearTransform(FEditorViewportClient* VC, EBlenderTransformMode ClearMode);
+
+	// --- Overlay ---
+	void AttachOverlay(FEditorViewportClient* VC);
+	void DetachOverlay();
+	void RefreshOverlay();
+
+	// --- Transform Math helpers ---
+	FVector GetConstraintAxisWorld(EBlenderAxisConstraint Axis, EBlenderConstraintSpace Space) const;
+	FVector ComputeMoveDeltaWorld(FEditorViewportClient* VC) const;
+	void ComputeRotateAxisAndAngleDeg(FEditorViewportClient* VC, FVector& OutAxisWorld, double& OutAngleDeg) const;
+	FVector ComputeScaleFactors() const;
+	bool TryParseNumericValue(double& OutValue) const;
+
+	FUnrealBlenderViewModeModule& Module;
+
+	// Active Navigation state
+	EBlenderNavMode ActiveNavMode = EBlenderNavMode::None;
+	FKey NavMouseButton = EKeys::Invalid;
+	FEditorViewportClient* NavViewportClient = nullptr;
+	FVector NavPivot = FVector::ZeroVector;
+	FVector NavInitialViewLoc = FVector::ZeroVector;
+	FRotator NavInitialViewRot = FRotator::ZeroRotator;
+	FVector NavInitialLookAt = FVector::ZeroVector;
+	float NavInitialOrthoZoom = 0.0f;
+	double NavAccumYawDeg = 0.0;
+	double NavAccumPitchDeg = 0.0;
+	double NavAccumZoomDelta = 0.0;
+	FVector2D NavLastMouseScreen = FVector2D::ZeroVector;
+
+	// Active Modal Transform state
+	EBlenderTransformMode TransformMode = EBlenderTransformMode::None;
+	EBlenderAxisConstraint AxisConstraint = EBlenderAxisConstraint::None;
+	EBlenderConstraintSpace ConstraintSpace = EBlenderConstraintSpace::Global;
+	FEditorViewportClient* TransformViewportClient = nullptr;
+	FControlRigEditMode* TransformControlRigMode = nullptr;
+	int32 ActiveTransactionIndex = INDEX_NONE;
+
+	FVector PivotWorld = FVector::ZeroVector;
+	FQuat LocalBasisWorld = FQuat::Identity;
+	FVector2D TransformStartPixel = FVector2D::ZeroVector;
+	FVector2D TransformEffectivePixel = FVector2D::ZeroVector;
+	FVector2D TransformLastScreenPos = FVector2D::ZeroVector;
+	FVector2D PivotPixel = FVector2D::ZeroVector;
+	double AccumulatedAngleRad = 0.0;
+	double LastCursorAngleRad = 0.0;
+	double AccumulatedScaleDist = 0.0;
+	double StartScaleDist = 100.0;
+
+	FString NumericInput;
+	double LastDisplayedScalar = 0.0;
+	FVector LastDisplayedVector = FVector::ZeroVector;
+
+	TArray<FControlSnapshot> ControlSnapshots;
+	TArray<FActorSnapshot> ActorSnapshots;
+	TArray<FComponentSnapshot> ComponentSnapshots;
+	TArray<TUniquePtr<FControlRigInteractionScope>> ControlRigScopes;
+
+	// Viewport Overlay
+	TWeakPtr<SEditorViewport> OverlayHostViewport;
+	TSharedPtr<SBlenderViewportOverlay> OverlayWidget;
+};

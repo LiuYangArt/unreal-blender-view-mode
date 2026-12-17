@@ -1,0 +1,29 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "Unreal Blender View Mode",
+	"Description": "Blender-style viewport navigation (Turntable + Auto Depth + Emulate 3-Button Alt) and modal G/R/S transforms with X/V/Z axis locking, numeric input, and Alt+G/R/S clear for Unreal Engine 5.9+.",
+	"Category": "Editor",
+	"CreatedBy": "LiuYang",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"EditorOnly": true,
+	"Modules": [
+		{
+			"Name": "UnrealBlenderViewMode",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": [
+				"Editor"
+			]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ControlRig",
+			"Enabled": true
+		}
+	]
+}

@@ -1,0 +1,38 @@
+# Unreal Blender View Mode
+
+Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewport navigation and modal transforms (`G` / `R` / `S`) into Unreal Engine — designed for Control Rig Animation Mode and general Level / Persona viewports.
+
+## Features (Phase 1)
+
+- **Toolbar Toggle**: One-click `Blender` toggle button on Level Viewport (`LevelEditor.ViewportToolbar`) and Persona Animation Viewport (`AnimationEditor.ViewportToolbar`). When toggled off, 100% native UE controls are restored.
+- **Viewport Navigation** (matches Blender Turntable + Auto Depth + Emulate 3-Button Alt):
+  - **Orbit (Turntable)**: `Alt + LMB` or `MMB`
+  - **Pan**: `Alt + Shift + LMB` or `Shift + MMB`
+  - **Zoom (Dolly)**: `Alt + Ctrl + LMB` (vertical drag, inverted by default) / `Ctrl + MMB` / `Mouse Wheel`
+- **Modal Transforms** (Control Rig controls & Level Actors, with full Undo + Sequencer Auto-Key compatibility):
+  - **`G` / `R` / `S`**: Free Move / Rotate / Scale without holding mouse buttons
+  - **`X` / `V` (Y) / `Z`**: Lock single axis (1st press Global → 2nd press Local → 3rd press Free; configurable in Editor Preferences)
+  - **`Shift + X / V / Y / Z`**: Lock plane perpendicular to axis
+  - **`C`**: Clear active axis constraint
+  - **Direct Numeric Input**: Type `0-9`, `.`, `-`, `Backspace` while transforming (e.g., `R` → `Z` → `45` → `Enter`)
+  - **`Shift` (hold)**: 0.1× precision mode
+  - **Confirm / Cancel**: `LMB` / `Enter` / `Space` confirms; `RMB` / `Esc` restores exact initial transform and cancels transaction
+  - **Viewport HUD**: Live projected 3D axis guide lines and status pill
+- **Clear Transforms**:
+  - **`Alt + G` / `Alt + R` / `Alt + S`**: Reset Location / Rotation / Scale of selected Control Rig controls (to rest/initial local transform) or selected Actors.
+
+## Installation in Any UE Project
+
+Link live via NTFS Junction (recommended for local development):
+
+```powershell
+pwsh Scripts/LinkToProject.ps1 -ProjectDir "C:\Path\To\YourUEProject" -Mode Junction
+```
+
+Or copy a standalone snapshot into a VCS-managed project:
+
+```powershell
+pwsh Scripts/LinkToProject.ps1 -ProjectDir "C:\Path\To\YourUEProject" -Mode Copy
+```
+
+Then enable `"UnrealBlenderViewMode"` (with `"TargetAllowList": ["Editor"]`) in your `.uproject` and build the Editor target.
