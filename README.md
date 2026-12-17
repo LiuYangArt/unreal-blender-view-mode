@@ -17,7 +17,7 @@ Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewp
   - **`B` (Set Snap Base / Temporary Pivot)**:
     - In **`G` (Move)**: Pick a vertex, Control Rig control, or surface point on your selection as the snap base, then automatically snap that exact point to any other scene vertex / surface / control (combinable with `X/V/Z` axis locks; hold `Ctrl` to pause target snapping)
     - In **`R` (Rotate) / `S` (Scale)**: Pick any vertex / control / surface point as a temporary rotation/scaling pivot for the current transform
-  - **Direct Numeric Input**: Type `0-9`, `.`, `-`, `Backspace` while transforming (e.g., `R` → `Z` → `45` → `Enter`)
+  - **Direct Numeric Input (Mouse-Direction Aware)**: Type `0-9`, `.`, `-`, `Backspace` while transforming (e.g., `G` → `X` → drag toward desired side → `20` → `Enter` moves 20 cm in your mouse drag direction, or `R` → `Z` → drag → `45` → `Enter`; press `-` to flip direction)
   - **`Shift` (hold)**: 0.1× precision mode
   - **Confirm / Cancel**: `LMB` / `Enter` / `Space` confirms; `RMB` / `Esc` restores exact initial transform and cancels transaction
   - **Viewport HUD**: Live projected 3D axis guide lines and status pill

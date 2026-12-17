@@ -36,6 +36,49 @@
 
 namespace BlenderViewModeInternal
 {
+	struct FModalMouseDirState
+	{
+		double MoveAxisSign = 1.0;
+		FVector MoveFreeDirWorld = FVector::ZeroVector;
+		double RotateSign = 1.0;
+		bool bHasMoveDir = false;
+		bool bHasRotateDir = false;
+
+		bool bFrozenForNumeric = false;
+		double FrozenMoveAxisSign = 1.0;
+		FVector FrozenMoveFreeDirWorld = FVector::ZeroVector;
+		double FrozenRotateSign = 1.0;
+		bool bFrozenHasMoveFreeDir = false;
+
+		void Reset()
+		{
+			MoveAxisSign = 1.0;
+			MoveFreeDirWorld = FVector::ZeroVector;
+			RotateSign = 1.0;
+			bHasMoveDir = false;
+			bHasRotateDir = false;
+			bFrozenForNumeric = false;
+			FrozenMoveAxisSign = 1.0;
+			FrozenMoveFreeDirWorld = FVector::ZeroVector;
+			FrozenRotateSign = 1.0;
+			bFrozenHasMoveFreeDir = false;
+		}
+
+		void FreezeForNumeric()
+		{
+			if (!bFrozenForNumeric)
+			{
+				bFrozenForNumeric = true;
+				FrozenMoveAxisSign = bHasMoveDir ? MoveAxisSign : 1.0;
+				FrozenMoveFreeDirWorld = MoveFreeDirWorld;
+				bFrozenHasMoveFreeDir = bHasMoveDir && !MoveFreeDirWorld.IsNearlyZero();
+				FrozenRotateSign = bHasRotateDir ? RotateSign : 1.0;
+			}
+		}
+	};
+
+	static FModalMouseDirState GMouseDirState;
+
 	static const FLinearColor ColorAxisX(0.95f, 0.25f, 0.28f, 0.90f);
 	static const FLinearColor ColorAxisY(0.32f, 0.85f, 0.35f, 0.90f);
 	static const FLinearColor ColorAxisZ(0.28f, 0.58f, 0.98f, 0.90f);
@@ -1132,6 +1175,7 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 	ConstraintSpace = EBlenderConstraintSpace::Global;
 	TransformViewportClient = VC;
 	NumericInput.Reset();
+	BlenderViewModeInternal::GMouseDirState.Reset();
 	LastDisplayedScalar = 0.0;
 	LastDisplayedVector = FVector::ZeroVector;
 
@@ -1945,6 +1989,7 @@ void FBlenderViewModeInputProcessor::SwitchModalTransformMode(EBlenderTransformM
 
 	TransformMode = NewMode;
 	NumericInput.Reset();
+	BlenderViewModeInternal::GMouseDirState.Reset();
 	TransformStartPixel = TransformEffectivePixel;
 	const FVector2D StartVec = TransformStartPixel - PivotPixel;
 	LastCursorAngleRad = FMath::Atan2(StartVec.Y, StartVec.X);
@@ -2015,6 +2060,10 @@ bool FBlenderViewModeInputProcessor::TryHandleNumericKey(const FKey& Key)
 	{
 		if (!NumericInput.Contains(TEXT(".")))
 		{
+			if (NumericInput.IsEmpty())
+			{
+				BlenderViewModeInternal::GMouseDirState.FreezeForNumeric();
+			}
 			if (NumericInput.IsEmpty() || NumericInput == TEXT("-"))
 			{
 				NumericInput += TEXT("0");
@@ -2027,6 +2076,10 @@ bool FBlenderViewModeInputProcessor::TryHandleNumericKey(const FKey& Key)
 	}
 	else if (Key == EKeys::Hyphen || Key == EKeys::Subtract)
 	{
+		if (NumericInput.IsEmpty())
+		{
+			BlenderViewModeInternal::GMouseDirState.FreezeForNumeric();
+		}
 		if (NumericInput.StartsWith(TEXT("-")))
 		{
 			NumericInput.RemoveAt(0);
@@ -2044,6 +2097,10 @@ bool FBlenderViewModeInputProcessor::TryHandleNumericKey(const FKey& Key)
 		if (!NumericInput.IsEmpty())
 		{
 			NumericInput.RemoveAt(NumericInput.Len() - 1);
+			if (NumericInput.IsEmpty())
+			{
+				BlenderViewModeInternal::GMouseDirState.bFrozenForNumeric = false;
+			}
 			ApplyModalTransformFromState(/*bFinalCommit=*/false);
 			RefreshOverlay();
 		}
@@ -2056,6 +2113,10 @@ bool FBlenderViewModeInputProcessor::TryHandleNumericKey(const FKey& Key)
 
 	if (NumericInput.Len() < 16)
 	{
+		if (NumericInput.IsEmpty())
+		{
+			BlenderViewModeInternal::GMouseDirState.FreezeForNumeric();
+		}
 		NumericInput.AppendChar(DigitChar);
 		ApplyModalTransformFromState(/*bFinalCommit=*/false);
 		RefreshOverlay();
@@ -2179,26 +2240,66 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 	double NumericVal = 0.0;
 	if (TryParseNumericValue(NumericVal))
 	{
+		const double AxisDirSign = BlenderViewModeInternal::GMouseDirState.bFrozenForNumeric
+			? BlenderViewModeInternal::GMouseDirState.FrozenMoveAxisSign
+			: 1.0;
+
 		if (AxisConstraint == EBlenderAxisConstraint::AxisX ||
 			AxisConstraint == EBlenderAxisConstraint::AxisY ||
 			AxisConstraint == EBlenderAxisConstraint::AxisZ)
 		{
-			return GetConstraintAxisWorld(AxisConstraint, ConstraintSpace) * NumericVal;
+			return GetConstraintAxisWorld(AxisConstraint, ConstraintSpace) * (NumericVal * AxisDirSign);
 		}
-		if (AxisConstraint == EBlenderAxisConstraint::PlaneYZ)
+		if (AxisConstraint == EBlenderAxisConstraint::PlaneYZ ||
+			AxisConstraint == EBlenderAxisConstraint::PlaneXZ ||
+			AxisConstraint == EBlenderAxisConstraint::PlaneXY)
 		{
-			return GetConstraintAxisWorld(EBlenderAxisConstraint::AxisY, ConstraintSpace) * NumericVal;
+			if (BlenderViewModeInternal::GMouseDirState.bFrozenForNumeric &&
+				BlenderViewModeInternal::GMouseDirState.bFrozenHasMoveFreeDir)
+			{
+				const FVector ExcludedNormal = GetConstraintAxisWorld(AxisConstraint, ConstraintSpace);
+				FVector PlaneDir = BlenderViewModeInternal::GMouseDirState.FrozenMoveFreeDirWorld;
+				PlaneDir -= ExcludedNormal * FVector::DotProduct(PlaneDir, ExcludedNormal);
+				if (PlaneDir.Normalize())
+				{
+					return PlaneDir * NumericVal;
+				}
+			}
+			const EBlenderAxisConstraint FallbackAxis = (AxisConstraint == EBlenderAxisConstraint::PlaneYZ)
+				? EBlenderAxisConstraint::AxisY
+				: EBlenderAxisConstraint::AxisX;
+			return GetConstraintAxisWorld(FallbackAxis, ConstraintSpace) * NumericVal;
 		}
-		if (AxisConstraint == EBlenderAxisConstraint::PlaneXZ)
+		if (BlenderViewModeInternal::GMouseDirState.bFrozenForNumeric &&
+			BlenderViewModeInternal::GMouseDirState.bFrozenHasMoveFreeDir)
 		{
-			return GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace) * NumericVal;
-		}
-		if (AxisConstraint == EBlenderAxisConstraint::PlaneXY)
-		{
-			return GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace) * NumericVal;
+			return BlenderViewModeInternal::GMouseDirState.FrozenMoveFreeDirWorld * NumericVal;
 		}
 		return ViewRight * NumericVal;
 	}
+
+	auto RecordMouseMoveDirection = [&](const FVector& DeltaWorld) -> FVector
+	{
+		if (AxisConstraint == EBlenderAxisConstraint::AxisX ||
+			AxisConstraint == EBlenderAxisConstraint::AxisY ||
+			AxisConstraint == EBlenderAxisConstraint::AxisZ)
+		{
+			const FVector AxisDir = GetConstraintAxisWorld(AxisConstraint, ConstraintSpace);
+			const double SignedProj = FVector::DotProduct(DeltaWorld, AxisDir);
+			if (FMath::Abs(SignedProj) > 0.25)
+			{
+				BlenderViewModeInternal::GMouseDirState.MoveAxisSign = (SignedProj >= 0.0) ? 1.0 : -1.0;
+				BlenderViewModeInternal::GMouseDirState.MoveFreeDirWorld = AxisDir * BlenderViewModeInternal::GMouseDirState.MoveAxisSign;
+				BlenderViewModeInternal::GMouseDirState.bHasMoveDir = true;
+			}
+		}
+		else if (DeltaWorld.SizeSquared() > 0.0625)
+		{
+			BlenderViewModeInternal::GMouseDirState.MoveFreeDirWorld = DeltaWorld.GetSafeNormal();
+			BlenderViewModeInternal::GMouseDirState.bHasMoveDir = true;
+		}
+		return DeltaWorld;
+	};
 
 	// Snap Base -> Target snap delta (when B-key base is set and Ctrl isn't pausing snap)
 	if (bHasCustomSnapBase && !bCtrlSnapPaused && bHasActiveSnapTarget)
@@ -2209,16 +2310,16 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 			AxisConstraint == EBlenderAxisConstraint::AxisZ)
 		{
 			const FVector AxisDir = GetConstraintAxisWorld(AxisConstraint, ConstraintSpace);
-			return AxisDir * FVector::DotProduct(RawDelta, AxisDir);
+			return RecordMouseMoveDirection(AxisDir * FVector::DotProduct(RawDelta, AxisDir));
 		}
 		if (AxisConstraint == EBlenderAxisConstraint::PlaneYZ ||
 			AxisConstraint == EBlenderAxisConstraint::PlaneXZ ||
 			AxisConstraint == EBlenderAxisConstraint::PlaneXY)
 		{
 			const FVector ExcludedNormal = GetConstraintAxisWorld(AxisConstraint, ConstraintSpace);
-			return RawDelta - ExcludedNormal * FVector::DotProduct(RawDelta, ExcludedNormal);
+			return RecordMouseMoveDirection(RawDelta - ExcludedNormal * FVector::DotProduct(RawDelta, ExcludedNormal));
 		}
-		return RawDelta;
+		return RecordMouseMoveDirection(RawDelta);
 	}
 
 	FVector StartOrigin, StartDir, CurOrigin, CurDir;
@@ -2239,7 +2340,7 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 
 	if (AxisConstraint == EBlenderAxisConstraint::None)
 	{
-		return CamPlaneDelta;
+		return RecordMouseMoveDirection(CamPlaneDelta);
 	}
 
 	if (AxisConstraint == EBlenderAxisConstraint::AxisX ||
@@ -2253,10 +2354,10 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 			BlenderViewModeInternal::ClosestPointOnLineToRay(PivotWorld, AxisDir, StartOrigin, StartDir, bPerspective, S0) &&
 			BlenderViewModeInternal::ClosestPointOnLineToRay(PivotWorld, AxisDir, CurOrigin, CurDir, bPerspective, S1))
 		{
-			return AxisDir * (S1 - S0);
+			return RecordMouseMoveDirection(AxisDir * (S1 - S0));
 		}
 		// Grazing-angle fallback: project screen-plane delta onto axis
-		return AxisDir * FVector::DotProduct(CamPlaneDelta, AxisDir);
+		return RecordMouseMoveDirection(AxisDir * FVector::DotProduct(CamPlaneDelta, AxisDir));
 	}
 
 	// Plane constraint (PlaneYZ / PlaneXZ / PlaneXY)
@@ -2266,11 +2367,11 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 		BlenderViewModeInternal::IntersectRayWithPlane(StartOrigin, StartDir, PivotWorld, ExcludedNormal, bPerspective, StartPlaneHit) &&
 		BlenderViewModeInternal::IntersectRayWithPlane(CurOrigin, CurDir, PivotWorld, ExcludedNormal, bPerspective, CurPlaneHit))
 	{
-		return CurPlaneHit - StartPlaneHit;
+		return RecordMouseMoveDirection(CurPlaneHit - StartPlaneHit);
 	}
 
 	// Edge-on fallback: project screen-plane delta onto the constraint plane
-	return CamPlaneDelta - ExcludedNormal * FVector::DotProduct(CamPlaneDelta, ExcludedNormal);
+	return RecordMouseMoveDirection(CamPlaneDelta - ExcludedNormal * FVector::DotProduct(CamPlaneDelta, ExcludedNormal));
 }
 
 void FBlenderViewModeInputProcessor::ComputeRotateAxisAndAngleDeg(
@@ -2301,13 +2402,21 @@ void FBlenderViewModeInputProcessor::ComputeRotateAxisAndAngleDeg(
 	double NumericVal = 0.0;
 	if (TryParseNumericValue(NumericVal))
 	{
-		OutAngleDeg = NumericVal;
+		const double RotDirSign = BlenderViewModeInternal::GMouseDirState.bFrozenForNumeric
+			? BlenderViewModeInternal::GMouseDirState.FrozenRotateSign
+			: 1.0;
+		OutAngleDeg = NumericVal * RotDirSign;
 		return;
 	}
 
 	// Match screen clockwise drag with visual rotation around the chosen axis
 	const double FacingSign = (FVector::DotProduct(OutAxisWorld, ViewForward) >= 0.0) ? 1.0 : -1.0;
 	OutAngleDeg = FMath::RadiansToDegrees(AccumulatedAngleRad) * FacingSign;
+	if (FMath::Abs(OutAngleDeg) > 0.25)
+	{
+		BlenderViewModeInternal::GMouseDirState.RotateSign = (OutAngleDeg >= 0.0) ? 1.0 : -1.0;
+		BlenderViewModeInternal::GMouseDirState.bHasRotateDir = true;
+	}
 }
 
 FVector FBlenderViewModeInputProcessor::ComputeScaleFactors() const
@@ -2508,6 +2617,7 @@ void FBlenderViewModeInputProcessor::ConfirmModalTransform()
 	AxisConstraint = EBlenderAxisConstraint::None;
 	ConstraintSpace = EBlenderConstraintSpace::Global;
 	NumericInput.Reset();
+	BlenderViewModeInternal::GMouseDirState.Reset();
 	bPickingSnapBase = false;
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
@@ -2599,6 +2709,7 @@ void FBlenderViewModeInputProcessor::CancelModalTransform()
 	AxisConstraint = EBlenderAxisConstraint::None;
 	ConstraintSpace = EBlenderConstraintSpace::Global;
 	NumericInput.Reset();
+	BlenderViewModeInternal::GMouseDirState.Reset();
 	bPickingSnapBase = false;
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
