@@ -77,7 +77,140 @@ namespace BlenderViewModeInternal
 		}
 	};
 
+	struct FModalMmbAxisPickState
+	{
+		bool bDragging = false;
+		FKey TriggerButton = EKeys::Invalid;
+		FVector2D StartPixel = FVector2D::ZeroVector;
+		bool bDragged = false;
+		bool bHadConstraintBefore = false;
+		bool bPlaneMode = false;
+
+		void Reset()
+		{
+			bDragging = false;
+			TriggerButton = EKeys::Invalid;
+			StartPixel = FVector2D::ZeroVector;
+			bDragged = false;
+			bHadConstraintBefore = false;
+			bPlaneMode = false;
+		}
+	};
+
 	static FModalMouseDirState GMouseDirState;
+	static FModalMmbAxisPickState GMmbAxisPickState;
+
+	static bool ClipLine2DToRect(const FVector2D& P0, const FVector2D& P1, const FVector2D& RectSize, FVector2D& OutA, FVector2D& OutB)
+	{
+		const FVector2D D = P1 - P0;
+		double T0 = 0.0;
+		double T1 = 1.0;
+
+		auto ClipEdge = [&](double P, double Q) -> bool
+		{
+			if (FMath::Abs(P) < 1e-6)
+			{
+				return Q >= 0.0;
+			}
+			const double R = Q / P;
+			if (P < 0.0)
+			{
+				if (R > T1) return false;
+				if (R > T0) T0 = R;
+			}
+			else
+			{
+				if (R < T0) return false;
+				if (R < T1) T1 = R;
+			}
+			return true;
+		};
+
+		if (!ClipEdge(-D.X, P0.X) ||
+			!ClipEdge(D.X, RectSize.X - P0.X) ||
+			!ClipEdge(-D.Y, P0.Y) ||
+			!ClipEdge(D.Y, RectSize.Y - P0.Y))
+		{
+			return false;
+		}
+
+		OutA = P0 + D * T0;
+		OutB = P0 + D * T1;
+		return true;
+	}
+
+	static EBlenderAxisConstraint PickBestGlobalAxisFromDelta2D(
+		FEditorViewportClient* VC,
+		const FVector& PivotWorld,
+		const FVector2D& Delta2D)
+	{
+		if (!VC || !VC->Viewport || !VC->GetScene() || Delta2D.SizeSquared() < 1.0)
+		{
+			return EBlenderAxisConstraint::AxisX;
+		}
+
+		FSceneViewFamilyContext ViewFamily(FSceneViewFamily::ConstructionValues(
+			VC->Viewport,
+			VC->GetScene(),
+			VC->EngineShowFlags));
+		FSceneView* SceneView = VC->CalcSceneView(&ViewFamily);
+		if (!SceneView)
+		{
+			return EBlenderAxisConstraint::AxisX;
+		}
+
+		FVector2D PivotPx;
+		if (!SceneView->WorldToPixel(PivotWorld, PivotPx))
+		{
+			return EBlenderAxisConstraint::AxisX;
+		}
+
+		const FVector2D DragDir = Delta2D.GetSafeNormal();
+		const FVector Axes[3] = { FVector::XAxisVector, FVector::YAxisVector, FVector::ZAxisVector };
+		const EBlenderAxisConstraint AxisEnums[3] = {
+			EBlenderAxisConstraint::AxisX,
+			EBlenderAxisConstraint::AxisY,
+			EBlenderAxisConstraint::AxisZ
+		};
+
+		double BestScore = -1.0;
+		EBlenderAxisConstraint BestAxis = EBlenderAxisConstraint::AxisX;
+		const double ProbeStep = FMath::Max(10.0, FVector::Distance(VC->GetViewLocation(), PivotWorld) * 0.05);
+
+		for (int32 i = 0; i < 3; ++i)
+		{
+			FVector2D EndPx;
+			if (!SceneView->WorldToPixel(PivotWorld + Axes[i] * ProbeStep, EndPx))
+			{
+				continue;
+			}
+			FVector2D AxisDir2D = EndPx - PivotPx;
+			if (AxisDir2D.SizeSquared() < 0.25)
+			{
+				continue;
+			}
+			AxisDir2D.Normalize();
+			const double Score = FMath::Abs(FVector2D::DotProduct(DragDir, AxisDir2D));
+			if (Score > BestScore)
+			{
+				BestScore = Score;
+				BestAxis = AxisEnums[i];
+			}
+		}
+
+		return BestAxis;
+	}
+
+	static EBlenderAxisConstraint ToPlaneConstraint(EBlenderAxisConstraint SingleAxis)
+	{
+		switch (SingleAxis)
+		{
+		case EBlenderAxisConstraint::AxisX: return EBlenderAxisConstraint::PlaneYZ;
+		case EBlenderAxisConstraint::AxisY: return EBlenderAxisConstraint::PlaneXZ;
+		case EBlenderAxisConstraint::AxisZ: return EBlenderAxisConstraint::PlaneXY;
+		default:                            return SingleAxis;
+		}
+	}
 
 	static const FLinearColor ColorAxisX(0.95f, 0.25f, 0.28f, 0.90f);
 	static const FLinearColor ColorAxisY(0.32f, 0.85f, 0.35f, 0.90f);
@@ -1178,6 +1311,7 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 	TransformViewportClient = VC;
 	NumericInput.Reset();
 	BlenderViewModeInternal::GMouseDirState.Reset();
+	BlenderViewModeInternal::GMmbAxisPickState.Reset();
 	LastDisplayedScalar = 0.0;
 	LastDisplayedVector = FVector::ZeroVector;
 
@@ -1992,6 +2126,7 @@ void FBlenderViewModeInputProcessor::SwitchModalTransformMode(EBlenderTransformM
 	TransformMode = NewMode;
 	NumericInput.Reset();
 	BlenderViewModeInternal::GMouseDirState.Reset();
+	BlenderViewModeInternal::GMmbAxisPickState.Reset();
 	TransformStartPixel = TransformEffectivePixel;
 	const FVector2D StartVec = TransformStartPixel - PivotPixel;
 	LastCursorAngleRad = FMath::Atan2(StartVec.Y, StartVec.X);
@@ -2184,6 +2319,25 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 	const double PrevDist = PrevFromPivot.Size();
 	const double CurDist = CurFromPivot.Size();
 	AccumulatedScaleDist += (CurDist - PrevDist) * Precision;
+
+	// Live Alt+LMB / MMB auto-constrain axis dragging (matches Blender & smart_transform v0.2.1)
+	if (BlenderViewModeInternal::GMmbAxisPickState.bDragging)
+	{
+		const FVector2D MmbDelta = CurPixel - BlenderViewModeInternal::GMmbAxisPickState.StartPixel;
+		if (MmbDelta.Size() >= 6.0)
+		{
+			BlenderViewModeInternal::GMmbAxisPickState.bDragged = true;
+			const bool bUsePlane = (bShiftHeld || BlenderViewModeInternal::GMmbAxisPickState.bPlaneMode)
+				&& (TransformMode != EBlenderTransformMode::Rotate);
+			const EBlenderAxisConstraint BestSingle = BlenderViewModeInternal::PickBestGlobalAxisFromDelta2D(
+				TransformViewportClient, PivotWorld, MmbDelta);
+			const EBlenderAxisConstraint Desired = bUsePlane
+				? BlenderViewModeInternal::ToPlaneConstraint(BestSingle)
+				: BestSingle;
+			ConstraintSpace = EBlenderConstraintSpace::Global;
+			AxisConstraint = Desired;
+		}
+	}
 
 	// Move target snapping:
 	// - Normal G: active while holding Ctrl (snaps Pivot -> Target)
@@ -2718,6 +2872,7 @@ void FBlenderViewModeInputProcessor::ConfirmModalTransform()
 	ConstraintSpace = EBlenderConstraintSpace::Global;
 	NumericInput.Reset();
 	BlenderViewModeInternal::GMouseDirState.Reset();
+	BlenderViewModeInternal::GMmbAxisPickState.Reset();
 	bPickingSnapBase = false;
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
@@ -2810,6 +2965,7 @@ void FBlenderViewModeInputProcessor::CancelModalTransform()
 	ConstraintSpace = EBlenderConstraintSpace::Global;
 	NumericInput.Reset();
 	BlenderViewModeInternal::GMouseDirState.Reset();
+	BlenderViewModeInternal::GMmbAxisPickState.Reset();
 	bPickingSnapBase = false;
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
@@ -3172,6 +3328,12 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 			State.HeaderText += FString::Printf(TEXT("   [SNAP %.4gx]"), GEditor->GetScaleGridSize());
 		}
 	}
+	if (BlenderViewModeInternal::GMmbAxisPickState.bDragging)
+	{
+		State.HeaderText += BlenderViewModeInternal::GMmbAxisPickState.bPlaneMode
+			? TEXT("   [PICK PLANE]")
+			: TEXT("   [PICK AXIS]");
+	}
 	if (!NumericInput.IsEmpty())
 	{
 		State.HeaderText += FString::Printf(TEXT("   |   Input: %s"), *NumericInput);
@@ -3202,7 +3364,7 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	const FVector2D ViewLocalSize = bHasSurfaceGeom ? SurfaceGeom.GetLocalSize() : FVector2D(1920.0, 1080.0);
 	const double LineExtend = ViewLocalSize.Size() * 1.5;
 
-	auto AddProjectedAxisLine = [&](const FVector& AxisDir, const FLinearColor& Color, float Thickness)
+	auto AddProjectedAxisLine = [&](const FVector& AxisDir, const FLinearColor& Color, float Thickness, bool bDashed)
 	{
 		const FVector ViewLoc = TransformViewportClient->GetViewLocation();
 		const FVector ViewForward = TransformViewportClient->GetViewRotation().Vector();
@@ -3243,41 +3405,94 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 				FVector2D Pivot2D = (S1 + S2) * 0.5;
 				ProjectWorldToOverlayLocal(TransformViewportClient, PivotWorld, Pivot2D);
 
-				FBlenderOverlayLine Line;
-				Line.Start = Pivot2D - Dir2D * LineExtend;
-				Line.End = Pivot2D + Dir2D * LineExtend;
-				Line.Color = Color;
-				Line.Thickness = Thickness;
-				State.GuideLines.Add(Line);
+				const FVector2D RawA = Pivot2D - Dir2D * LineExtend;
+				const FVector2D RawB = Pivot2D + Dir2D * LineExtend;
+
+				if (!bDashed)
+				{
+					FBlenderOverlayLine Line;
+					Line.Start = RawA;
+					Line.End = RawB;
+					Line.Color = Color;
+					Line.Thickness = Thickness;
+					State.GuideLines.Add(Line);
+				}
+				else
+				{
+					FVector2D ClipA, ClipB;
+					if (BlenderViewModeInternal::ClipLine2DToRect(RawA, RawB, ViewLocalSize, ClipA, ClipB))
+					{
+						const FVector2D SegVec = ClipB - ClipA;
+						const double TotalLen = SegVec.Size();
+						if (TotalLen >= 2.0)
+						{
+							const FVector2D StepDir = SegVec / TotalLen;
+							constexpr double DashLen = 9.0;
+							constexpr double GapLen = 6.0;
+							constexpr double Step = DashLen + GapLen;
+							for (double Pos = 0.0; Pos < TotalLen; Pos += Step)
+							{
+								const double EndPos = FMath::Min(TotalLen, Pos + DashLen);
+								FBlenderOverlayLine Dash;
+								Dash.Start = ClipA + StepDir * Pos;
+								Dash.End = ClipA + StepDir * EndPos;
+								Dash.Color = Color;
+								Dash.Thickness = Thickness;
+								State.GuideLines.Add(Dash);
+							}
+						}
+					}
+				}
 			}
 		}
 	};
 
-	switch (AxisConstraint)
+	if (BlenderViewModeInternal::GMmbAxisPickState.bDragging)
 	{
-	case EBlenderAxisConstraint::AxisX:
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace), BlenderViewModeInternal::ColorAxisX, 1.8f);
-		break;
-	case EBlenderAxisConstraint::AxisY:
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisY, ConstraintSpace), BlenderViewModeInternal::ColorAxisY, 1.8f);
-		break;
-	case EBlenderAxisConstraint::AxisZ:
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisZ, ConstraintSpace), BlenderViewModeInternal::ColorAxisZ, 1.8f);
-		break;
-	case EBlenderAxisConstraint::PlaneYZ:
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisY, ConstraintSpace), BlenderViewModeInternal::ColorAxisY, 1.4f);
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisZ, ConstraintSpace), BlenderViewModeInternal::ColorAxisZ, 1.4f);
-		break;
-	case EBlenderAxisConstraint::PlaneXZ:
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace), BlenderViewModeInternal::ColorAxisX, 1.4f);
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisZ, ConstraintSpace), BlenderViewModeInternal::ColorAxisZ, 1.4f);
-		break;
-	case EBlenderAxisConstraint::PlaneXY:
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace), BlenderViewModeInternal::ColorAxisX, 1.4f);
-		AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisY, ConstraintSpace), BlenderViewModeInternal::ColorAxisY, 1.4f);
-		break;
-	default:
-		break;
+		// Draw all 3 Global X/Y/Z guide axes: unselected axes as dashed guides, currently matched axis(es) highlighted solid
+		const bool bHighlightX = (AxisConstraint == EBlenderAxisConstraint::AxisX || AxisConstraint == EBlenderAxisConstraint::PlaneXZ || AxisConstraint == EBlenderAxisConstraint::PlaneXY);
+		const bool bHighlightY = (AxisConstraint == EBlenderAxisConstraint::AxisY || AxisConstraint == EBlenderAxisConstraint::PlaneYZ || AxisConstraint == EBlenderAxisConstraint::PlaneXY);
+		const bool bHighlightZ = (AxisConstraint == EBlenderAxisConstraint::AxisZ || AxisConstraint == EBlenderAxisConstraint::PlaneYZ || AxisConstraint == EBlenderAxisConstraint::PlaneXZ);
+
+		auto MakeGuideColor = [](const FLinearColor& Base, bool bActive) -> FLinearColor
+		{
+			return bActive
+				? FLinearColor(Base.R, Base.G, Base.B, 0.96f)
+				: FLinearColor(Base.R, Base.G, Base.B, 0.55f);
+		};
+
+		AddProjectedAxisLine(FVector::XAxisVector, MakeGuideColor(BlenderViewModeInternal::ColorAxisX, bHighlightX), bHighlightX ? 2.4f : 1.25f, !bHighlightX);
+		AddProjectedAxisLine(FVector::YAxisVector, MakeGuideColor(BlenderViewModeInternal::ColorAxisY, bHighlightY), bHighlightY ? 2.4f : 1.25f, !bHighlightY);
+		AddProjectedAxisLine(FVector::ZAxisVector, MakeGuideColor(BlenderViewModeInternal::ColorAxisZ, bHighlightZ), bHighlightZ ? 2.4f : 1.25f, !bHighlightZ);
+	}
+	else
+	{
+		switch (AxisConstraint)
+		{
+		case EBlenderAxisConstraint::AxisX:
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace), BlenderViewModeInternal::ColorAxisX, 1.8f, false);
+			break;
+		case EBlenderAxisConstraint::AxisY:
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisY, ConstraintSpace), BlenderViewModeInternal::ColorAxisY, 1.8f, false);
+			break;
+		case EBlenderAxisConstraint::AxisZ:
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisZ, ConstraintSpace), BlenderViewModeInternal::ColorAxisZ, 1.8f, false);
+			break;
+		case EBlenderAxisConstraint::PlaneYZ:
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisY, ConstraintSpace), BlenderViewModeInternal::ColorAxisY, 1.4f, false);
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisZ, ConstraintSpace), BlenderViewModeInternal::ColorAxisZ, 1.4f, false);
+			break;
+		case EBlenderAxisConstraint::PlaneXZ:
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace), BlenderViewModeInternal::ColorAxisX, 1.4f, false);
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisZ, ConstraintSpace), BlenderViewModeInternal::ColorAxisZ, 1.4f, false);
+			break;
+		case EBlenderAxisConstraint::PlaneXY:
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisX, ConstraintSpace), BlenderViewModeInternal::ColorAxisX, 1.4f, false);
+			AddProjectedAxisLine(GetConstraintAxisWorld(EBlenderAxisConstraint::AxisY, ConstraintSpace), BlenderViewModeInternal::ColorAxisY, 1.4f, false);
+			break;
+		default:
+			break;
+		}
 	}
 
 	// Custom Snap Base / Temp Pivot & Move Snap Target markers (works for both G->B and G+Ctrl Pivot Snap)
@@ -3359,7 +3574,9 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 
 bool FBlenderViewModeInputProcessor::HandleMouseButtonDownEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent)
 {
-	// While in modal G/R/S transform: LMB confirms (or confirms Snap Base when picking), RMB cancels
+	// While in modal G/R/S transform:
+	// - Alt+LMB (Emulate 3-Button) or MMB enters live 3-axis auto-constrain picking (Shift = Plane exclusion)
+	// - Plain LMB confirms (or confirms Snap Base when picking), RMB cancels
 	if (TransformMode != EBlenderTransformMode::None)
 	{
 		const FKey Button = MouseEvent.GetEffectingButton();
@@ -3375,6 +3592,48 @@ bool FBlenderViewModeInputProcessor::HandleMouseButtonDownEvent(FSlateApplicatio
 				CancelPickSnapBase();
 				return true;
 			}
+			return true;
+		}
+
+		const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
+		const bool bAltLmbAxisPick = Settings && Settings->bEmulate3ButtonMouseWithAlt
+			&& Button == EKeys::LeftMouseButton && MouseEvent.IsAltDown();
+		const bool bMmbAxisPick = Settings && Settings->bEnableMiddleMouseNavigation
+			&& Button == EKeys::MiddleMouseButton;
+
+		if (bAltLmbAxisPick || bMmbAxisPick)
+		{
+			FVector2D CurPixel = TransformEffectivePixel;
+			ScreenToViewportPixel(TransformViewportClient, MouseEvent.GetScreenSpacePosition(), CurPixel);
+
+			auto& Pick = BlenderViewModeInternal::GMmbAxisPickState;
+			Pick.bDragging = true;
+			Pick.TriggerButton = Button;
+			Pick.StartPixel = CurPixel;
+			Pick.bDragged = false;
+			Pick.bHadConstraintBefore = (AxisConstraint != EBlenderAxisConstraint::None);
+			Pick.bPlaneMode = MouseEvent.IsShiftDown() && (TransformMode != EBlenderTransformMode::Rotate);
+
+			// If no constraint yet and user already dragged mouse before pressing Alt+LMB/MMB, immediately snap to closest Global axis
+			if (!Pick.bHadConstraintBefore)
+			{
+				const FVector2D InitDelta = CurPixel - TransformStartPixel;
+				if (InitDelta.Size() >= 4.0)
+				{
+					const EBlenderAxisConstraint BestSingle = BlenderViewModeInternal::PickBestGlobalAxisFromDelta2D(
+						TransformViewportClient, PivotWorld, InitDelta);
+					ConstraintSpace = EBlenderConstraintSpace::Global;
+					AxisConstraint = Pick.bPlaneMode
+						? BlenderViewModeInternal::ToPlaneConstraint(BestSingle)
+						: BestSingle;
+					if (NumericInput.IsEmpty())
+					{
+						ApplyModalTransformFromState(/*bFinalCommit=*/false);
+					}
+				}
+			}
+
+			RefreshOverlay();
 			return true;
 		}
 
@@ -3431,6 +3690,47 @@ bool FBlenderViewModeInputProcessor::HandleMouseMoveEvent(FSlateApplication& Sla
 
 bool FBlenderViewModeInputProcessor::HandleMouseButtonUpEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent)
 {
+	if (TransformMode != EBlenderTransformMode::None &&
+		BlenderViewModeInternal::GMmbAxisPickState.bDragging &&
+		MouseEvent.GetEffectingButton() == BlenderViewModeInternal::GMmbAxisPickState.TriggerButton)
+	{
+		auto& Pick = BlenderViewModeInternal::GMmbAxisPickState;
+		const bool bHadConstraintBefore = Pick.bHadConstraintBefore;
+		const bool bDragged = Pick.bDragged;
+		const bool bPlaneMode = Pick.bPlaneMode;
+		Pick.Reset();
+
+		if (bHadConstraintBefore && !bDragged)
+		{
+			// Clicking Alt+LMB / MMB without dragging while already constrained clears the axis lock
+			AxisConstraint = EBlenderAxisConstraint::None;
+			ConstraintSpace = EBlenderConstraintSpace::Global;
+		}
+		else if (!bHadConstraintBefore && !bDragged && AxisConstraint == EBlenderAxisConstraint::None)
+		{
+			// Clicking in place without prior motion picks the axis closest to Pivot -> Cursor direction
+			FVector2D CurPixel = TransformEffectivePixel;
+			ScreenToViewportPixel(TransformViewportClient, MouseEvent.GetScreenSpacePosition(), CurPixel);
+			const FVector2D FromPivot = CurPixel - PivotPixel;
+			if (FromPivot.Size() >= 4.0)
+			{
+				const EBlenderAxisConstraint BestSingle = BlenderViewModeInternal::PickBestGlobalAxisFromDelta2D(
+					TransformViewportClient, PivotWorld, FromPivot);
+				ConstraintSpace = EBlenderConstraintSpace::Global;
+				AxisConstraint = bPlaneMode
+					? BlenderViewModeInternal::ToPlaneConstraint(BestSingle)
+					: BestSingle;
+			}
+		}
+
+		if (NumericInput.IsEmpty())
+		{
+			ApplyModalTransformFromState(/*bFinalCommit=*/false);
+		}
+		RefreshOverlay();
+		return true;
+	}
+
 	if (ActiveNavMode != EBlenderNavMode::None && MouseEvent.GetEffectingButton() == NavMouseButton)
 	{
 		EndNavigation();

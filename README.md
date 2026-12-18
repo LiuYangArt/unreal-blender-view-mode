@@ -12,6 +12,7 @@ Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewp
 - **Modal Transforms** (Control Rig controls & Level Actors, with full Undo + Sequencer Auto-Key compatibility):
   - **`G` / `R` / `S`**: Free Move / Rotate / Scale without holding mouse buttons
   - **`X` / `V` or `Y` / `Z`**: Lock single axis (1st press Global → 2nd press Local → 3rd press Free; both `V` and `Y` work for Y-axis out of the box, and every hotkey is customizable in **Edit → Editor Preferences → Plugins → Blender View Mode**)
+  - **`Alt + LMB` / `MMB` (Auto-Constrain Drag Axis Picker)**: Hold during `G` / `R` / `S` to display 3 dashed Global X/Y/Z preview axes from the pivot and drag toward any axis to highlight & lock it live (release to lock; hold `Shift` for plane exclusion; tap again without dragging to unlock)
   - **`Shift + X / V / Y / Z`**: Lock plane perpendicular to axis
   - **`C`**: Clear active axis constraint
   - **UE Native Grid / Angle / Scale Snapping & `Ctrl` Target Snap**:
