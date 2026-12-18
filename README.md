@@ -1,6 +1,6 @@
 # Unreal Blender View Mode
 
-Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewport navigation and modal transforms (`G` / `R` / `S`) into Unreal Engine — designed for Control Rig Animation Mode and general Level / Persona viewports.
+Standalone Unreal Engine 5.8+ / 5.9+ Editor-only plugin bringing Blender-style 3D viewport navigation and modal transforms (`G` / `R` / `S`) into Unreal Engine — designed for Control Rig Animation Mode and general Level / Persona viewports.
 
 ## Features (Phase 1)
 

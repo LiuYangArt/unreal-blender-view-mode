@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Framework/Application/IInputProcessor.h"
+#include "InputCoreTypes.h"
 #include "Rigs/RigHierarchyDefines.h"
 
 class AActor;

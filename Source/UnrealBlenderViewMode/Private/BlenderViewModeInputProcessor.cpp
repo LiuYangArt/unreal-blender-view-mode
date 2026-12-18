@@ -21,6 +21,7 @@
 #include "IControlRigObjectBinding.h"
 #include "LevelEditorViewport.h"
 #include "Rigs/RigHierarchy.h"
+#include "Runtime/Launch/Resources/Version.h"
 #include "Units/Execution/RigUnit_BeginExecution.h"
 #include "SceneView.h"
 #include "SEditorViewport.h"
@@ -282,6 +283,24 @@ namespace BlenderViewModeInternal
 		}
 		OutGeom = Host->GetTickSpaceGeometry();
 		return OutGeom.GetLocalSize().X > KINDA_SMALL_NUMBER && OutGeom.GetLocalSize().Y > KINDA_SMALL_NUMBER;
+	}
+
+	static ERigControlType GetControlTypeCompat(const URigHierarchy* Hierarchy, const FRigControlElement* ControlElem)
+	{
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9)
+		return Hierarchy->GetControlSettingsTopology(ControlElem).ControlType;
+#else
+		return ControlElem->Settings.ControlType;
+#endif
+	}
+
+	static ERigControlAnimationType GetControlAnimationTypeCompat(const URigHierarchy* Hierarchy, const FRigControlElement* ControlElem)
+	{
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9)
+		return Hierarchy->GetControlSettingsTopology(ControlElem).AnimationType;
+#else
+		return ControlElem->Settings.AnimationType;
+#endif
 	}
 
 	static FTransform GetRigHostingWorldTransform(const UControlRig* Rig)
@@ -1165,7 +1184,7 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 				Snap.InitialRigGlobalTransform = Rig->GetControlGlobalTransform(Key.Name);
 				Snap.InitialWorldTransform = Snap.InitialRigGlobalTransform * ComponentTransform;
 				Snap.InitialEulerAngles = Rig->GetControlSpecifiedEulerAngle(ControlElem);
-				Snap.ControlType = Rig->GetHierarchy()->GetControlSettingsTopology(ControlElem).ControlType;
+				Snap.ControlType = BlenderViewModeInternal::GetControlTypeCompat(Rig->GetHierarchy(), ControlElem);
 
 				ControlSnapshots.Add(MoveTemp(Snap));
 				SelectedControlKeys.Add(Key);
@@ -1957,9 +1976,9 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 				{
 					continue;
 				}
-				const FControlSettingsTopology& Topo = Hierarchy->GetControlSettingsTopology(Ctrl);
-				if (Topo.AnimationType != ERigControlAnimationType::AnimationControl &&
-					Topo.AnimationType != ERigControlAnimationType::ProxyControl)
+				const ERigControlAnimationType AnimType = BlenderViewModeInternal::GetControlAnimationTypeCompat(Hierarchy, Ctrl);
+				if (AnimType != ERigControlAnimationType::AnimationControl &&
+					AnimType != ERigControlAnimationType::ProxyControl)
 				{
 					continue;
 				}
