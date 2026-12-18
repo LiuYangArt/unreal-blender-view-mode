@@ -23,9 +23,11 @@
 #include "Layout/WidgetPath.h"
 #include "IControlRigObjectBinding.h"
 #include "LevelEditorViewport.h"
+#include "LevelInstance/LevelInstanceActor.h"
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
+#include "PackedLevelActor/PackedLevelActor.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Rendering/SkinWeightVertexBuffer.h"
 #include "Rigs/RigHierarchy.h"
@@ -33,9 +35,9 @@
 #include "Units/Execution/RigUnit_BeginExecution.h"
 #include "SceneView.h"
 #include "SEditorViewport.h"
+#include "Settings/LevelEditorViewportSettings.h"
 #include "Slate/SceneViewport.h"
 #include "ScopedTransaction.h"
-#include "SnappingUtils.h"
 #include "StaticMeshResources.h"
 #include "UnrealClient.h"
 #include "Widgets/SViewport.h"
@@ -410,6 +412,244 @@ namespace BlenderViewModeInternal
 		}
 
 		return IsEntirePrimitiveIgnoredForSnap(Prim);
+	}
+
+	static constexpr int32 GObbEdges[12][2] =
+	{
+		{ 0, 1 }, { 1, 3 }, { 3, 2 }, { 2, 0 }, // Bottom face
+		{ 4, 5 }, { 5, 7 }, { 7, 6 }, { 6, 4 }, // Top face
+		{ 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 }  // Vertical pillars
+	};
+
+	struct FBlenderOrientedBox
+	{
+		FTransform WorldTransform = FTransform::Identity;
+		FBox LocalBox = FBox(ForceInit);
+		FVector WorldCorners[8];
+		bool bValid = false;
+	};
+
+	static void FinalizeObbCorners(FBlenderOrientedBox& Obb)
+	{
+		if (!Obb.LocalBox.IsValid)
+		{
+			Obb.bValid = false;
+			return;
+		}
+		const FVector& Mn = Obb.LocalBox.Min;
+		const FVector& Mx = Obb.LocalBox.Max;
+		const FVector LocalCorners[8] =
+		{
+			FVector(Mn.X, Mn.Y, Mn.Z),
+			FVector(Mx.X, Mn.Y, Mn.Z),
+			FVector(Mn.X, Mx.Y, Mn.Z),
+			FVector(Mx.X, Mx.Y, Mn.Z),
+			FVector(Mn.X, Mn.Y, Mx.Z),
+			FVector(Mx.X, Mn.Y, Mx.Z),
+			FVector(Mn.X, Mx.Y, Mx.Z),
+			FVector(Mx.X, Mx.Y, Mx.Z)
+		};
+		for (int32 i = 0; i < 8; ++i)
+		{
+			Obb.WorldCorners[i] = Obb.WorldTransform.TransformPosition(LocalCorners[i]);
+		}
+		Obb.bValid = true;
+	}
+
+	static bool IsLevelContainerActor(const AActor* Actor)
+	{
+		return Actor && (Actor->IsA<APackedLevelActor>() || Actor->IsA<ALevelInstance>());
+	}
+
+	static bool BuildPrimitiveLocalBox(const UPrimitiveComponent* Prim, FBox& OutLocalBox)
+	{
+		if (!Prim)
+		{
+			return false;
+		}
+		if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Prim))
+		{
+			if (const UStaticMesh* SM = SMC->GetStaticMesh())
+			{
+				if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(SMC))
+				{
+					const FBoxSphereBounds LocalBounds = ISM->CalcBounds(FTransform::Identity);
+					OutLocalBox = LocalBounds.GetBox();
+					return OutLocalBox.IsValid && !OutLocalBox.GetSize().IsNearlyZero();
+				}
+				OutLocalBox = SM->GetBoundingBox();
+				return OutLocalBox.IsValid && !OutLocalBox.GetSize().IsNearlyZero();
+			}
+		}
+		const FBoxSphereBounds LocalBounds = Prim->CalcBounds(FTransform::Identity);
+		OutLocalBox = LocalBounds.GetBox();
+		return OutLocalBox.IsValid && !OutLocalBox.GetSize().IsNearlyZero();
+	}
+
+	static bool BuildComponentObb(const UPrimitiveComponent* Prim, int32 InstanceItem, FBlenderOrientedBox& OutObb)
+	{
+		if (!Prim)
+		{
+			return false;
+		}
+		if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(Prim))
+		{
+			if (InstanceItem != INDEX_NONE && ISM->GetStaticMesh())
+			{
+				FTransform InstWorldXform;
+				if (ISM->GetInstanceTransform(InstanceItem, InstWorldXform, /*bWorldSpace=*/true))
+				{
+					OutObb.WorldTransform = InstWorldXform;
+					OutObb.LocalBox = ISM->GetStaticMesh()->GetBoundingBox();
+					FinalizeObbCorners(OutObb);
+					return OutObb.bValid;
+				}
+			}
+		}
+		if (!BuildPrimitiveLocalBox(Prim, OutObb.LocalBox))
+		{
+			return false;
+		}
+		OutObb.WorldTransform = Prim->GetComponentTransform();
+		FinalizeObbCorners(OutObb);
+		return OutObb.bValid;
+	}
+
+	static bool BuildActorMergedObb(
+		const AActor* Actor,
+		bool bFilterMaterials,
+		bool bAllowFilteredFallback,
+		FBlenderOrientedBox& OutObb)
+	{
+		if (!Actor || Actor->IsHiddenEd() || !Actor->GetRootComponent())
+		{
+			return false;
+		}
+
+		const FTransform ActorWorldXform = Actor->GetActorTransform();
+		auto AccumulateComponents = [&](bool bApplyMatFilter, FBox& OutMergedLocal) -> bool
+		{
+			OutMergedLocal = FBox(ForceInit);
+			bool bAddedAny = false;
+			TInlineComponentArray<UPrimitiveComponent*> Prims(Actor);
+			for (const UPrimitiveComponent* Prim : Prims)
+			{
+				if (!Prim || !Prim->IsVisible())
+				{
+					continue;
+				}
+				const bool bIsMeshComp = Prim->IsA<UStaticMeshComponent>() || Prim->IsA<USkinnedMeshComponent>();
+				if (!bIsMeshComp)
+				{
+					continue;
+				}
+				if (bApplyMatFilter && IsEntirePrimitiveIgnoredForSnap(Prim))
+				{
+					continue;
+				}
+				FBox CompLocalBox(ForceInit);
+				if (!BuildPrimitiveLocalBox(Prim, CompLocalBox))
+				{
+					continue;
+				}
+				const FTransform CompRelToActor = Prim->GetComponentTransform().GetRelativeTransform(ActorWorldXform);
+				const FVector& Mn = CompLocalBox.Min;
+				const FVector& Mx = CompLocalBox.Max;
+				const FVector Corners[8] =
+				{
+					FVector(Mn.X, Mn.Y, Mn.Z), FVector(Mx.X, Mn.Y, Mn.Z),
+					FVector(Mn.X, Mx.Y, Mn.Z), FVector(Mx.X, Mx.Y, Mn.Z),
+					FVector(Mn.X, Mn.Y, Mx.Z), FVector(Mx.X, Mn.Y, Mx.Z),
+					FVector(Mn.X, Mx.Y, Mx.Z), FVector(Mx.X, Mx.Y, Mx.Z)
+				};
+				for (int32 i = 0; i < 8; ++i)
+				{
+					OutMergedLocal += CompRelToActor.TransformPosition(Corners[i]);
+				}
+				bAddedAny = true;
+			}
+			return bAddedAny && OutMergedLocal.IsValid;
+		};
+
+		FBox MergedLocal(ForceInit);
+		bool bBuilt = AccumulateComponents(bFilterMaterials, MergedLocal);
+		if (!bBuilt && bFilterMaterials && bAllowFilteredFallback)
+		{
+			bBuilt = AccumulateComponents(/*bApplyMatFilter=*/false, MergedLocal);
+		}
+		if (!bBuilt)
+		{
+			return false;
+		}
+
+		OutObb.WorldTransform = ActorWorldXform;
+		OutObb.LocalBox = MergedLocal;
+		FinalizeObbCorners(OutObb);
+		return OutObb.bValid;
+	}
+
+	static bool IntersectRayWithObb(
+		const FVector& RayOrigin,
+		const FVector& RayDir,
+		const FBlenderOrientedBox& Obb,
+		FVector& OutWorldHit,
+		double& OutRayT)
+	{
+		if (!Obb.bValid)
+		{
+			return false;
+		}
+		const FVector LocalOrigin = Obb.WorldTransform.InverseTransformPosition(RayOrigin);
+		const FVector LocalEnd = Obb.WorldTransform.InverseTransformPosition(RayOrigin + RayDir * 1000.0);
+		const FVector LocalStep = LocalEnd - LocalOrigin;
+		const double StepLen = LocalStep.Size();
+		if (StepLen <= KINDA_SMALL_NUMBER)
+		{
+			return false;
+		}
+		const FVector LocalDir = LocalStep / StepLen;
+
+		double TMin = 0.0;
+		double TMax = 1e12;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			const double O = LocalOrigin[Axis];
+			const double D = LocalDir[Axis];
+			const double BMin = Obb.LocalBox.Min[Axis];
+			const double BMax = Obb.LocalBox.Max[Axis];
+			if (FMath::Abs(D) < 1e-8)
+			{
+				if (O < BMin || O > BMax)
+				{
+					return false;
+				}
+			}
+			else
+			{
+				double T1 = (BMin - O) / D;
+				double T2 = (BMax - O) / D;
+				if (T1 > T2)
+				{
+					Swap(T1, T2);
+				}
+				TMin = FMath::Max(TMin, T1);
+				TMax = FMath::Min(TMax, T2);
+				if (TMin > TMax)
+				{
+					return false;
+				}
+			}
+		}
+
+		const double HitLocalT = (TMin > 0.0) ? TMin : TMax;
+		if (HitLocalT < 0.0)
+		{
+			return false;
+		}
+		const FVector LocalHit = LocalOrigin + LocalDir * HitLocalT;
+		OutWorldHit = Obb.WorldTransform.TransformPosition(LocalHit);
+		OutRayT = FVector::DotProduct(OutWorldHit - RayOrigin, RayDir);
+		return OutRayT >= 0.0;
 	}
 
 	static bool IsTextWidgetType(const FName& TypeName)
@@ -1434,6 +1674,8 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 	ActiveSnapTargetWorld = FVector::ZeroVector;
 	ActiveSnapTargetKind = EBlenderSnapKind::None;
 	bCtrlHeldDuringTransform = false;
+	bHasHoverSnapObb = false;
+	ClearLockedSnapObb();
 
 	bPendingModalMoveUpdate = false;
 	PendingModalCursorScreenPos = CursorScreenPos;
@@ -2045,6 +2287,7 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 	};
 
 	OutKind = EBlenderSnapKind::None;
+	bHasHoverSnapObb = false;
 	if (!IsEditorViewportValid(VC) || !VC->GetScene())
 	{
 		return false;
@@ -2058,6 +2301,7 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 	const bool bWantFace = !Settings || Settings->bSnapToFace;
 	const bool bWantControl = !Settings || Settings->bSnapToControlRig;
 	const bool bIgnoreTranslucentAndDecals = !Settings || Settings->bIgnoreTranslucentAndDecalsWhenSnapping;
+	const bool bUseBoundingBoxSnap = Settings && Settings->bSnapToBoundingBox;
 
 	FVector2D PixelPos;
 	if (!ScreenToViewportPixel(VC, ScreenPos, PixelPos))
@@ -2198,6 +2442,9 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 
 	// 1. Pure-CPU complex visibility ray trace under cursor (ZERO GetHitProxy / GPU readback stall!)
 	// Supports iterative pass-through for Mesh Decals (MD_DeferredDecal) & translucent/additive cards even when set to Block Visibility.
+	// Note: when OBB is Ctrl-locked, skip scene ray traces entirely and snap solely to the locked OBB.
+	const bool bUseLockedObbOnly = bUseBoundingBoxSnap && bCtrlHeldDuringTransform && bHasLockedSnapObb && LockedSnapObbLocalBox.IsValid;
+
 	FHitResult SurfaceHit;
 	bool bHasSurfaceHit = false;
 	double SurfaceHitDepth = TNumericLimits<double>::Max();
@@ -2274,13 +2521,522 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 		return false;
 	};
 
-	if (World)
+	if (World && !bUseLockedObbOnly)
 	{
 		bHasSurfaceHit = TraceFirstValidSurface(RayOrigin, RayDir, SurfaceHit);
 		if (bHasSurfaceHit)
 		{
 			SurfaceHitDepth = FVector::DotProduct(SurfaceHit.ImpactPoint - ViewLoc, ViewForward);
 		}
+	}
+
+	// ========================================================================
+	// Fast Oriented Bounding Box (OBB) Snap Mode (rotates with object/instance)
+	// Smart container routing:
+	// - Ctrl-locked OBB          -> snap exclusively to the locked OBB with 1.6x tolerance
+	// - ISM / HISM hit           -> single hit instance OBB
+	// - PackedLevelActor / LI    -> single hit child component OBB (no giant merged box)
+	// - Regular Actor / BP prop  -> merged Actor-local OBB rotating with ActorTransform
+	// ========================================================================
+	if (bUseBoundingBoxSnap)
+	{
+		struct FObbCandidate
+		{
+			BlenderViewModeInternal::FBlenderOrientedBox Box;
+			const void* DedupKey = nullptr;
+			int32 DedupItem = INDEX_NONE;
+			bool bFromDirectHit = false;
+		};
+
+		TArray<FObbCandidate, TInlineAllocator<8>> CandidateObbs;
+		constexpr int32 MaxCandidateObbs = 8;
+
+		auto TryAddObb = [&](const BlenderViewModeInternal::FBlenderOrientedBox& Box, const void* Key, int32 Item, bool bDirectHit)
+		{
+			if (!Box.bValid)
+			{
+				return;
+			}
+			for (FObbCandidate& Existing : CandidateObbs)
+			{
+				if (Existing.DedupKey == Key && Existing.DedupItem == Item)
+				{
+					Existing.bFromDirectHit = Existing.bFromDirectHit || bDirectHit;
+					return;
+				}
+			}
+			if (CandidateObbs.Num() >= MaxCandidateObbs)
+			{
+				return;
+			}
+			FObbCandidate& Added = CandidateObbs.AddDefaulted_GetRef();
+			Added.Box = Box;
+			Added.DedupKey = Key;
+			Added.DedupItem = Item;
+			Added.bFromDirectHit = bDirectHit;
+		};
+
+		if (bUseLockedObbOnly)
+		{
+			BlenderViewModeInternal::FBlenderOrientedBox LockedBox;
+			LockedBox.WorldTransform = LockedSnapObbTransform;
+			LockedBox.LocalBox = LockedSnapObbLocalBox;
+			for (int32 c = 0; c < 8; ++c)
+			{
+				LockedBox.WorldCorners[c] = LockedSnapObbCorners[c];
+			}
+			LockedBox.bValid = true;
+			TryAddObb(LockedBox, this, 0, /*bDirectHit=*/true);
+		}
+		else
+		{
+			auto AddHitObb = [&](const FHitResult& Hit, bool bDirectHit)
+			{
+				UPrimitiveComponent* HitPrim = Hit.GetComponent();
+				if (!HitPrim)
+				{
+					return;
+				}
+				AActor* HitActor = Hit.GetActor();
+				if (bIgnoreDraggedTargets && HitActor && CachedIgnoredActors.Contains(HitActor))
+				{
+					return;
+				}
+
+				// Rule A: ISM / HISM always uses the exact hit instance's oriented box
+				if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(HitPrim))
+				{
+					if (Hit.Item != INDEX_NONE)
+					{
+						BlenderViewModeInternal::FBlenderOrientedBox InstObb;
+						if (BlenderViewModeInternal::BuildComponentObb(ISM, Hit.Item, InstObb))
+						{
+							TryAddObb(InstObb, ISM, Hit.Item, bDirectHit);
+							return;
+						}
+					}
+				}
+
+				// Rule B: PackedLevelActor / LevelInstance uses the hit sub-component's own oriented box (never merges the whole packed level)
+				if (BlenderViewModeInternal::IsLevelContainerActor(HitActor))
+				{
+					BlenderViewModeInternal::FBlenderOrientedBox CompObb;
+					if (BlenderViewModeInternal::BuildComponentObb(HitPrim, INDEX_NONE, CompObb))
+					{
+						TryAddObb(CompObb, HitPrim, INDEX_NONE, bDirectHit);
+						return;
+					}
+				}
+
+				// Rule C: Regular Actor / Blueprint prop merges visible solid meshes in Actor-local space
+				const bool bExemptSelected = !bIgnoreDraggedTargets && IsOwnedBySelection(HitPrim);
+				BlenderViewModeInternal::FBlenderOrientedBox ActorObb;
+				if (HitActor && BlenderViewModeInternal::BuildActorMergedObb(
+					HitActor,
+					bIgnoreTranslucentAndDecals && !bExemptSelected,
+					/*bAllowFilteredFallback=*/bExemptSelected,
+					ActorObb))
+				{
+					TryAddObb(ActorObb, HitActor, INDEX_NONE, bDirectHit);
+					return;
+				}
+
+				// Fallback to hit primitive's own OBB
+				BlenderViewModeInternal::FBlenderOrientedBox PrimObb;
+				if (BlenderViewModeInternal::BuildComponentObb(HitPrim, INDEX_NONE, PrimObb))
+				{
+					TryAddObb(PrimObb, HitPrim, INDEX_NONE, bDirectHit);
+				}
+			};
+
+			if (bHasSurfaceHit)
+			{
+				AddHitObb(SurfaceHit, /*bDirectHit=*/true);
+			}
+			else if (World)
+			{
+				// Fringe CPU rays catch silhouette corners of OBBs when cursor hovers just outside a mesh
+				const double FringePx = FMath::Max(4.0, SnapRadiusPx * 0.45);
+				const FVector2D FringeOffsets[4] =
+				{
+					FVector2D(FringePx, 0.0), FVector2D(-FringePx, 0.0),
+					FVector2D(0.0, FringePx), FVector2D(0.0, -FringePx)
+				};
+				for (int32 fi = 0; fi < 4; ++fi)
+				{
+					FVector OffsetOrigin, OffsetDir;
+					SceneView->DeprojectFVector2D(PixelPos + FringeOffsets[fi], OffsetOrigin, OffsetDir);
+					OffsetDir.Normalize();
+					FHitResult FringeHit;
+					if (TraceFirstValidSurface(OffsetOrigin, OffsetDir, FringeHit))
+					{
+						AddHitObb(FringeHit, /*bDirectHit=*/false);
+					}
+				}
+			}
+
+			// When picking Base (B key): always include the transforming selection's OBBs so concave cutouts / outer corners snap effortlessly
+			if (!bIgnoreDraggedTargets)
+			{
+				for (const FActorSnapshot& Snap : ActorSnapshots)
+				{
+					AActor* SelActor = Snap.Actor.Get();
+					if (!SelActor || SelActor->IsHiddenEd())
+					{
+						continue;
+					}
+					// Rule D: If user selected a PackedLevelActor/LevelInstance and ray already hit a specific sub-item inside it,
+					// prefer that sub-item's OBB; otherwise provide the whole container OBB for silhouette snapping.
+					if (BlenderViewModeInternal::IsLevelContainerActor(SelActor) &&
+						bHasSurfaceHit && SurfaceHit.GetActor() == SelActor)
+					{
+						continue;
+					}
+					BlenderViewModeInternal::FBlenderOrientedBox SelObb;
+					if (BlenderViewModeInternal::BuildActorMergedObb(
+						SelActor,
+						bIgnoreTranslucentAndDecals,
+						/*bAllowFilteredFallback=*/true,
+						SelObb))
+					{
+						TryAddObb(SelObb, SelActor, INDEX_NONE, /*bDirectHit=*/false);
+					}
+				}
+				for (const FComponentSnapshot& Snap : ComponentSnapshots)
+				{
+					if (const UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Snap.Component.Get()))
+					{
+						BlenderViewModeInternal::FBlenderOrientedBox CompObb;
+						if (BlenderViewModeInternal::BuildComponentObb(Prim, INDEX_NONE, CompObb))
+						{
+							TryAddObb(CompObb, Prim, INDEX_NONE, /*bDirectHit=*/false);
+						}
+					}
+				}
+			}
+		}
+
+		// Relax snap radius by 1.6x while Ctrl-locked onto a single OBB so slight hand drift outside the box still grabs its corners/edges cleanly
+		const double ObbSnapRadius = bUseLockedObbOnly ? (SnapRadiusLocal * 1.6) : SnapRadiusLocal;
+
+		bool bObbFoundVert = false;
+		double ObbBestVertScore = ObbSnapRadius;
+		FVector ObbBestVertWorld = FVector::ZeroVector;
+		int32 ObbBestVertIdx = INDEX_NONE;
+
+		bool bObbFoundMid = false;
+		const double ObbMaxMidDist = ObbSnapRadius * 0.90;
+		double ObbBestMidScore = ObbMaxMidDist;
+		FVector ObbBestMidWorld = FVector::ZeroVector;
+		int32 ObbBestMidIdx = INDEX_NONE;
+
+		bool bObbFoundEdge = false;
+		const double ObbMaxEdgeDist = bUseLockedObbOnly
+			? FMath::Min(26.0, ObbSnapRadius * 0.65)
+			: FMath::Min(15.0, ObbSnapRadius * 0.65);
+		double ObbBestEdgeScore = ObbMaxEdgeDist;
+		FVector ObbBestEdgeWorld = FVector::ZeroVector;
+		int32 ObbBestEdgeIdx = INDEX_NONE;
+
+		bool bObbFoundFace = false;
+		double ObbBestFaceT = TNumericLimits<double>::Max();
+		FVector ObbBestFaceWorld = FVector::ZeroVector;
+		int32 ObbBestFaceIdx = INDEX_NONE;
+
+		const double ObbMaxVertDistSq = ObbSnapRadius * ObbSnapRadius;
+		const double ObbMaxMidDistSq = ObbMaxMidDist * ObbMaxMidDist;
+		const double ObbMaxEdgeDistSq = ObbMaxEdgeDist * ObbMaxEdgeDist;
+
+		for (int32 ObbIdx = 0; ObbIdx < CandidateObbs.Num(); ++ObbIdx)
+		{
+			const BlenderViewModeInternal::FBlenderOrientedBox& Obb = CandidateObbs[ObbIdx].Box;
+
+			// Exact ray intersection with the 6 oriented box faces
+			FVector FaceHitWorld = FVector::ZeroVector;
+			double FaceHitT = TNumericLimits<double>::Max();
+			const bool bRayHitThisObb = BlenderViewModeInternal::IntersectRayWithObb(RayOrigin, RayDir, Obb, FaceHitWorld, FaceHitT);
+			const double RefDepth = bRayHitThisObb
+				? FVector::DotProduct(FaceHitWorld - ViewLoc, ViewForward)
+				: SurfaceHitDepth;
+			const bool bHasRefDepth = bRayHitThisObb || bHasSurfaceHit;
+
+			if (bWantFace && bRayHitThisObb && FaceHitT < ObbBestFaceT)
+			{
+				ObbBestFaceT = FaceHitT;
+				ObbBestFaceWorld = FaceHitWorld;
+				ObbBestFaceIdx = ObbIdx;
+				bObbFoundFace = true;
+			}
+
+			// Project the 8 rotated corners
+			FVector2D CornerLocal[8];
+			double CornerDepth[8];
+			bool bCornerValid[8] = { false, false, false, false, false, false, false, false };
+			for (int32 c = 0; c < 8; ++c)
+			{
+				if (ProjectLocal(Obb.WorldCorners[c], CornerLocal[c], CornerDepth[c]))
+				{
+					bCornerValid[c] = true;
+					if (bWantVertex)
+					{
+						const double DistSq = FVector2D::DistSquared(CursorLocal, CornerLocal[c]);
+						if (DistSq < ObbMaxVertDistSq)
+						{
+							const double Dist2D = FMath::Sqrt(DistSq);
+							const double OcclusionPenalty = (bHasRefDepth && CornerDepth[c] > RefDepth + 15.0) ? 10.0 : 0.0;
+							const double Score = Dist2D + OcclusionPenalty;
+							if (Score < ObbBestVertScore)
+							{
+								ObbBestVertScore = Score;
+								ObbBestVertWorld = Obb.WorldCorners[c];
+								ObbBestVertIdx = ObbIdx;
+								bObbFoundVert = true;
+							}
+						}
+					}
+				}
+			}
+
+			// Evaluate the 12 rotated box edges & edge centers
+			if (bWantEdge || bWantEdgeCenter)
+			{
+				for (int32 e = 0; e < 12; ++e)
+				{
+					const int32 A = BlenderViewModeInternal::GObbEdges[e][0];
+					const int32 B = BlenderViewModeInternal::GObbEdges[e][1];
+					if (!bCornerValid[A] || !bCornerValid[B])
+					{
+						continue;
+					}
+					const FVector& WA = Obb.WorldCorners[A];
+					const FVector& WB = Obb.WorldCorners[B];
+					const FVector2D& LA = CornerLocal[A];
+					const FVector2D& LB = CornerLocal[B];
+
+					if (bWantEdgeCenter)
+					{
+						const FVector WMid = (WA + WB) * 0.5;
+						FVector2D LMid;
+						double DMid = 0.0;
+						if (ProjectLocal(WMid, LMid, DMid))
+						{
+							const double DistSq = FVector2D::DistSquared(CursorLocal, LMid);
+							if (DistSq < ObbMaxMidDistSq)
+							{
+								const double Dist2D = FMath::Sqrt(DistSq);
+								const double OcclusionPenalty = (bHasRefDepth && DMid > RefDepth + 15.0) ? 10.0 : 0.0;
+								const double Score = Dist2D + OcclusionPenalty;
+								if (Score < ObbBestMidScore)
+								{
+									ObbBestMidScore = Score;
+									ObbBestMidWorld = WMid;
+									ObbBestMidIdx = ObbIdx;
+									bObbFoundMid = true;
+								}
+							}
+						}
+					}
+
+					if (bWantEdge)
+					{
+						const FVector2D Seg = LB - LA;
+						const double LenSq = Seg.SizeSquared();
+						if (LenSq >= 1.0)
+						{
+							const double T2D = FMath::Clamp(FVector2D::DotProduct(CursorLocal - LA, Seg) / LenSq, 0.0, 1.0);
+							const FVector2D Closest2D = LA + Seg * T2D;
+							const double DistSq = FVector2D::DistSquared(CursorLocal, Closest2D);
+							if (DistSq < ObbMaxEdgeDistSq)
+							{
+								const double Dist2D = FMath::Sqrt(DistSq);
+								FVector WEdge = FMath::Lerp(WA, WB, T2D);
+								const FVector EdgeVec = WB - WA;
+								const double EdgeLen = EdgeVec.Size();
+								if (EdgeLen > KINDA_SMALL_NUMBER)
+								{
+									const FVector EdgeDir = EdgeVec / EdgeLen;
+									double ParamS = 0.0;
+									if (BlenderViewModeInternal::ClosestPointOnLineToRay(WA, EdgeDir, RayOrigin, RayDir, bPerspective, ParamS))
+									{
+										ParamS = FMath::Clamp(ParamS, 0.0, EdgeLen);
+										WEdge = WA + EdgeDir * ParamS;
+									}
+								}
+								const double DEdge = FVector::DotProduct(WEdge - ViewLoc, ViewForward);
+								const double OcclusionPenalty = (bHasRefDepth && DEdge > RefDepth + 15.0) ? 10.0 : 0.0;
+								const double Score = Dist2D + OcclusionPenalty;
+								if (Score < ObbBestEdgeScore)
+								{
+									ObbBestEdgeScore = Score;
+									ObbBestEdgeWorld = WEdge;
+									ObbBestEdgeIdx = ObbIdx;
+									bObbFoundEdge = true;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Control Rig control centers still work seamlessly in Animation Mode (skipped while locked to a specific OBB)
+		bool bObbFoundCtrl = false;
+		double ObbBestCtrlDistSq = ObbMaxVertDistSq;
+		FVector ObbBestCtrlWorld = FVector::ZeroVector;
+		if (bWantControl && TransformControlRigMode && !bUseLockedObbOnly)
+		{
+			const TArray<UControlRig*> ActiveRigs = TransformControlRigMode->GetControlRigsArray(/*bIsVisible=*/true);
+			for (UControlRig* Rig : ActiveRigs)
+			{
+				if (!Rig || !Rig->GetHierarchy())
+				{
+					continue;
+				}
+				const FTransform CompTransform = BlenderViewModeInternal::GetRigHostingWorldTransform(Rig);
+				URigHierarchy* Hierarchy = Rig->GetHierarchy();
+				TArray<FRigControlElement*> Controls;
+				Rig->GetControlsInOrder(Controls);
+				for (const FRigControlElement* Ctrl : Controls)
+				{
+					if (!Ctrl)
+					{
+						continue;
+					}
+					const ERigControlAnimationType AnimType = BlenderViewModeInternal::GetControlAnimationTypeCompat(Hierarchy, Ctrl);
+					if (AnimType != ERigControlAnimationType::AnimationControl &&
+						AnimType != ERigControlAnimationType::ProxyControl)
+					{
+						continue;
+					}
+					if (bIgnoreDraggedTargets && CachedIgnoredControls.Contains(Ctrl->GetKey()))
+					{
+						continue;
+					}
+					const FVector CtrlWorld = (Rig->GetControlGlobalTransform(Ctrl->GetFName()) * CompTransform).GetLocation();
+					FVector2D CtrlLocal;
+					double CtrlDepth = 0.0;
+					if (ProjectLocal(CtrlWorld, CtrlLocal, CtrlDepth))
+					{
+						const double DistSq = FVector2D::DistSquared(CursorLocal, CtrlLocal);
+						if (DistSq < ObbBestCtrlDistSq)
+						{
+							ObbBestCtrlDistSq = DistSq;
+							ObbBestCtrlWorld = CtrlWorld;
+							bObbFoundCtrl = true;
+						}
+					}
+				}
+			}
+		}
+
+		auto SetPreviewObb = [&](int32 WinnerIdx)
+		{
+			if (CandidateObbs.IsValidIndex(WinnerIdx))
+			{
+				const BlenderViewModeInternal::FBlenderOrientedBox& Winner = CandidateObbs[WinnerIdx].Box;
+				bHasHoverSnapObb = true;
+				HoverSnapObbTransform = Winner.WorldTransform;
+				HoverSnapObbLocalBox = Winner.LocalBox;
+				for (int32 c = 0; c < 8; ++c)
+				{
+					HoverSnapObbCorners[c] = Winner.WorldCorners[c];
+				}
+				// Holding Ctrl while hovering/hitting an OBB automatically locks onto that OBB until Ctrl is released
+				if (bCtrlHeldDuringTransform && !bHasLockedSnapObb)
+				{
+					bHasLockedSnapObb = true;
+					LockedSnapObbTransform = Winner.WorldTransform;
+					LockedSnapObbLocalBox = Winner.LocalBox;
+					for (int32 c = 0; c < 8; ++c)
+					{
+						LockedSnapObbCorners[c] = Winner.WorldCorners[c];
+					}
+				}
+			}
+		};
+
+		if (bObbFoundVert)
+		{
+			SetPreviewObb(ObbBestVertIdx);
+			OutWorldPos = ObbBestVertWorld;
+			OutKind = EBlenderSnapKind::Vertex;
+			LogPerfIfEnabled();
+			return true;
+		}
+		if (bObbFoundMid)
+		{
+			SetPreviewObb(ObbBestMidIdx);
+			OutWorldPos = ObbBestMidWorld;
+			OutKind = EBlenderSnapKind::EdgeCenter;
+			LogPerfIfEnabled();
+			return true;
+		}
+		if (bObbFoundCtrl)
+		{
+			if (CandidateObbs.Num() > 0 && CandidateObbs[0].bFromDirectHit)
+			{
+				SetPreviewObb(0);
+			}
+			OutWorldPos = ObbBestCtrlWorld;
+			OutKind = EBlenderSnapKind::Control;
+			LogPerfIfEnabled();
+			return true;
+		}
+		if (bObbFoundEdge)
+		{
+			SetPreviewObb(ObbBestEdgeIdx);
+			OutWorldPos = ObbBestEdgeWorld;
+			OutKind = EBlenderSnapKind::Edge;
+			LogPerfIfEnabled();
+			return true;
+		}
+		if (bObbFoundFace)
+		{
+			SetPreviewObb(ObbBestFaceIdx);
+			OutWorldPos = ObbBestFaceWorld;
+			OutKind = EBlenderSnapKind::Surface;
+			LogPerfIfEnabled();
+			return true;
+		}
+		if (bWantFace && bHasSurfaceHit)
+		{
+			if (CandidateObbs.Num() > 0)
+			{
+				SetPreviewObb(0);
+			}
+			OutWorldPos = SurfaceHit.ImpactPoint;
+			OutKind = EBlenderSnapKind::Surface;
+			LogPerfIfEnabled();
+			return true;
+		}
+
+		// Keep hovered/locked OBB wireframe visible even when cursor drifts outside its snap radius
+		if (CandidateObbs.Num() > 0 && (bUseLockedObbOnly || CandidateObbs[0].bFromDirectHit))
+		{
+			SetPreviewObb(0);
+		}
+
+		// Empty-space plane fallback ONLY when picking Base (skipped while locked onto an OBB)
+		if (!bIgnoreDraggedTargets && !bUseLockedObbOnly && !RayDir.IsNearlyZero())
+		{
+			FVector PlaneHit;
+			if (BlenderViewModeInternal::IntersectRayWithPlane(
+				RayOrigin,
+				RayDir,
+				PivotWorld,
+				ViewForward,
+				bPerspective,
+				PlaneHit))
+			{
+				OutWorldPos = PlaneHit;
+				OutKind = EBlenderSnapKind::Plane;
+				LogPerfIfEnabled();
+				return true;
+			}
+		}
+
+		LogPerfIfEnabled();
+		return false;
 	}
 
 	// 2. Gather bounded candidate StaticMesh & SkinnedMesh components (pure CPU, ISM-aware, 2D bounds culled)
@@ -3081,6 +3837,29 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 	return false;
 }
 
+void FBlenderViewModeInputProcessor::ClearLockedSnapObb()
+{
+	bHasLockedSnapObb = false;
+	LockedSnapObbTransform = FTransform::Identity;
+	LockedSnapObbLocalBox = FBox(ForceInit);
+}
+
+void FBlenderViewModeInputProcessor::TryLockHoverSnapObb()
+{
+	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
+	if (!Settings || !Settings->bSnapToBoundingBox || !bHasHoverSnapObb || !HoverSnapObbLocalBox.IsValid)
+	{
+		return;
+	}
+	bHasLockedSnapObb = true;
+	LockedSnapObbTransform = HoverSnapObbTransform;
+	LockedSnapObbLocalBox = HoverSnapObbLocalBox;
+	for (int32 c = 0; c < 8; ++c)
+	{
+		LockedSnapObbCorners[c] = HoverSnapObbCorners[c];
+	}
+}
+
 void FBlenderViewModeInputProcessor::BeginPickSnapBase(const FVector2D& CursorScreenPos)
 {
 	if (TransformMode == EBlenderTransformMode::None || !IsEditorViewportValid(TransformViewportClient))
@@ -3091,18 +3870,31 @@ void FBlenderViewModeInputProcessor::BeginPickSnapBase(const FVector2D& CursorSc
 	bPickingSnapBase = true;
 	bHasActiveSnapTarget = false;
 	ActiveSnapTargetKind = EBlenderSnapKind::None;
+	bCtrlHeldDuringTransform = false;
+	ClearLockedSnapObb();
 
 	// Restore selection to initial pose while picking the base point on the model (matching Blender B-key behavior)
 	RestoreTargetsToInitialPoseForPreview();
 
-	UpdatePickSnapBase(CursorScreenPos);
+	UpdatePickSnapBase(CursorScreenPos, /*bCtrlHeld=*/false);
 }
 
-void FBlenderViewModeInputProcessor::UpdatePickSnapBase(const FVector2D& CursorScreenPos)
+void FBlenderViewModeInputProcessor::UpdatePickSnapBase(const FVector2D& CursorScreenPos, bool bCtrlHeld)
 {
 	if (!bPickingSnapBase || !IsEditorViewportValid(TransformViewportClient))
 	{
 		return;
+	}
+
+	const bool bWasCtrlHeld = bCtrlHeldDuringTransform;
+	bCtrlHeldDuringTransform = bCtrlHeld;
+	if (!bCtrlHeld)
+	{
+		ClearLockedSnapObb();
+	}
+	else if (!bWasCtrlHeld && !bHasLockedSnapObb)
+	{
+		TryLockHoverSnapObb();
 	}
 
 	TransformLastScreenPos = CursorScreenPos;
@@ -3123,6 +3915,10 @@ void FBlenderViewModeInputProcessor::ConfirmPickSnapBase(const FVector2D& Cursor
 
 	TransformLastScreenPos = CursorScreenPos;
 	ProbeSnapPoint(TransformViewportClient, CursorScreenPos, /*bIgnoreDraggedTargets=*/false, HoverSnapBaseWorld, HoverSnapBaseKind);
+
+	// Always clear any Ctrl-locked Base OBB before transitioning to target movement snapping
+	ClearLockedSnapObb();
+	bHasHoverSnapObb = false;
 
 	bPickingSnapBase = false;
 	bHasCustomSnapBase = true;
@@ -3156,6 +3952,8 @@ void FBlenderViewModeInputProcessor::CancelPickSnapBase()
 		return;
 	}
 
+	ClearLockedSnapObb();
+	bHasHoverSnapObb = false;
 	bPickingSnapBase = false;
 	bPendingModalMoveUpdate = false;
 	ResetPreviewTransformCache();
@@ -3170,6 +3968,8 @@ void FBlenderViewModeInputProcessor::SwitchModalTransformMode(EBlenderTransformM
 		return;
 	}
 
+	ClearLockedSnapObb();
+	bHasHoverSnapObb = false;
 	TransformMode = NewMode;
 	NumericInput.Reset();
 	BlenderViewModeInternal::GMouseDirState.Reset();
@@ -3329,7 +4129,7 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 
 	if (bPickingSnapBase)
 	{
-		UpdatePickSnapBase(CursorScreenPos);
+		UpdatePickSnapBase(CursorScreenPos, bCtrlHeld);
 		return;
 	}
 
@@ -3342,7 +4142,16 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 	}
 	TransformLastScreenPos = CursorScreenPos;
 
+	const bool bWasCtrlHeld = bCtrlHeldDuringTransform;
 	bCtrlHeldDuringTransform = bCtrlHeld;
+	if (!bCtrlHeld)
+	{
+		ClearLockedSnapObb();
+	}
+	else if (!bWasCtrlHeld && !bHasLockedSnapObb)
+	{
+		TryLockHoverSnapObb();
+	}
 
 	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
 	const double Precision = (bShiftHeld && Settings) ? static_cast<double>(Settings->PrecisionMultiplier) : 1.0;
@@ -3403,6 +4212,7 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 	{
 		bHasActiveSnapTarget = false;
 		ActiveSnapTargetKind = EBlenderSnapKind::None;
+		bHasHoverSnapObb = false;
 	}
 
 	if (NumericInput.IsEmpty())
@@ -3414,31 +4224,44 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 
 bool FBlenderViewModeInputProcessor::IsMoveTargetSnapActive() const
 {
+	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
+	const bool bObbMode = Settings && Settings->bSnapToBoundingBox;
+	// In OBB Mode: holding Ctrl locks onto the hovered/hit OBB (both for plain G and G->B), releasing Ctrl unlocks.
+	// In standard Mesh Mode: plain G holds Ctrl to snap Pivot->Target; G->B holds Ctrl to temporarily pause snap.
+	const bool bSnapTriggerActive = bObbMode
+		? (bHasCustomSnapBase || bCtrlHeldDuringTransform)
+		: (bHasCustomSnapBase != bCtrlHeldDuringTransform);
+
 	return TransformMode == EBlenderTransformMode::Translate
 		&& !bPickingSnapBase
 		&& NumericInput.IsEmpty()
-		&& (bHasCustomSnapBase != bCtrlHeldDuringTransform);
+		&& bSnapTriggerActive;
 }
 
 bool FBlenderViewModeInputProcessor::IsRotateGridSnapActive() const
 {
+	const ULevelEditorViewportSettings* ViewportSettings = GetDefault<ULevelEditorViewportSettings>();
+	const bool bRotGridEnabled = ViewportSettings && ViewportSettings->RotGridEnabled;
 	return TransformMode == EBlenderTransformMode::Rotate
 		&& !bPickingSnapBase
 		&& NumericInput.IsEmpty()
-		&& (FSnappingUtils::IsRotationSnapEnabled() != bCtrlHeldDuringTransform);
+		&& (bRotGridEnabled != bCtrlHeldDuringTransform);
 }
 
 bool FBlenderViewModeInputProcessor::IsScaleGridSnapActive() const
 {
+	const ULevelEditorViewportSettings* ViewportSettings = GetDefault<ULevelEditorViewportSettings>();
+	const bool bScaleGridEnabled = ViewportSettings && ViewportSettings->SnapScaleEnabled;
 	return TransformMode == EBlenderTransformMode::Scale
 		&& !bPickingSnapBase
 		&& NumericInput.IsEmpty()
-		&& (FSnappingUtils::IsScaleSnapEnabled() != bCtrlHeldDuringTransform);
+		&& (bScaleGridEnabled != bCtrlHeldDuringTransform);
 }
 
 FVector FBlenderViewModeInputProcessor::ApplyMoveGridSnap(const FVector& DeltaWorld) const
 {
-	if (!GEditor || !FSnappingUtils::IsSnapToGridEnabled())
+	const ULevelEditorViewportSettings* ViewportSettings = GetDefault<ULevelEditorViewportSettings>();
+	if (!GEditor || !ViewportSettings || !ViewportSettings->GridEnabled)
 	{
 		return DeltaWorld;
 	}
@@ -3958,6 +4781,8 @@ void FBlenderViewModeInputProcessor::ConfirmModalTransform()
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
 	bCtrlHeldDuringTransform = false;
+	bHasHoverSnapObb = false;
+	ClearLockedSnapObb();
 	bPendingModalMoveUpdate = false;
 	ResetPreviewTransformCache();
 	CachedIgnoredActors.Reset();
@@ -4056,6 +4881,8 @@ void FBlenderViewModeInputProcessor::CancelModalTransform()
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
 	bCtrlHeldDuringTransform = false;
+	bHasHoverSnapObb = false;
+	ClearLockedSnapObb();
 	bPendingModalMoveUpdate = false;
 	ResetPreviewTransformCache();
 	CachedIgnoredActors.Reset();
@@ -4273,7 +5100,67 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	const FString YKeyName = (Settings && Settings->AxisYKey.IsValid()) ? Settings->AxisYKey.GetFName().ToString() : TEXT("V");
 	const FString ZKeyName = (Settings && Settings->AxisZKey.IsValid()) ? Settings->AxisZKey.GetFName().ToString() : TEXT("Z");
 	const FString SnapBaseKeyName = (Settings && Settings->SnapBaseKey.IsValid()) ? Settings->SnapBaseKey.GetFName().ToString() : TEXT("B");
+	const bool bObbModeActive = Settings && Settings->bSnapToBoundingBox;
 	TSharedPtr<SEditorViewport> Host = TransformViewportClient->GetEditorViewportWidget();
+
+	FGeometry SurfaceGeom;
+	const bool bHasSurfaceGeom = BlenderViewModeInternal::GetRenderSurfaceGeometry(TransformViewportClient, SurfaceGeom);
+	const FVector2D ViewLocalSize = bHasSurfaceGeom ? SurfaceGeom.GetLocalSize() : FVector2D(1920.0, 1080.0);
+
+	// Helper to project the hovered/locked 3D oriented bounding box (12 edges) safely into the viewport overlay
+	const bool bObbBoxLocked = bObbModeActive && bHasLockedSnapObb && bCtrlHeldDuringTransform;
+	auto AddProjectedObbWireframe = [&](const FLinearColor& WireColor, float Thickness)
+	{
+		if (!bHasHoverSnapObb || !bObbModeActive)
+		{
+			return;
+		}
+		const FVector ViewLoc = TransformViewportClient->GetViewLocation();
+		const FVector ViewForward = TransformViewportClient->GetViewRotation().Vector();
+		const bool bPersp = TransformViewportClient->IsPerspective();
+		const FVector NearOrigin = ViewLoc + ViewForward * 5.0;
+
+		for (int32 e = 0; e < 12; ++e)
+		{
+			FVector P1 = HoverSnapObbCorners[BlenderViewModeInternal::GObbEdges[e][0]];
+			FVector P2 = HoverSnapObbCorners[BlenderViewModeInternal::GObbEdges[e][1]];
+			if (bPersp)
+			{
+				const double D1 = FVector::DotProduct(P1 - NearOrigin, ViewForward);
+				const double D2 = FVector::DotProduct(P2 - NearOrigin, ViewForward);
+				if (D1 < 0.0 && D2 < 0.0)
+				{
+					continue;
+				}
+				if (D1 < 0.0)
+				{
+					const double Alpha = (-D1) / FMath::Max(1e-4, D2 - D1);
+					P1 = FMath::Lerp(P1, P2, Alpha);
+				}
+				else if (D2 < 0.0)
+				{
+					const double Alpha = (-D2) / FMath::Max(1e-4, D1 - D2);
+					P2 = FMath::Lerp(P2, P1, Alpha);
+				}
+			}
+
+			FVector2D S1, S2;
+			if (ProjectWorldToOverlayLocal(TransformViewportClient, P1, S1) &&
+				ProjectWorldToOverlayLocal(TransformViewportClient, P2, S2))
+			{
+				FVector2D ClipA, ClipB;
+				if (BlenderViewModeInternal::ClipLine2DToRect(S1, S2, ViewLocalSize, ClipA, ClipB))
+				{
+					FBlenderOverlayLine WireLine;
+					WireLine.Start = ClipA;
+					WireLine.End = ClipB;
+					WireLine.Color = WireColor;
+					WireLine.Thickness = Thickness;
+					State.GuideLines.Add(WireLine);
+				}
+			}
+		}
+	};
 
 	// Special overlay layout while picking the Snap Base / Temporary Pivot (B key)
 	if (bPickingSnapBase)
@@ -4282,12 +5169,19 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 		const TCHAR* KindLabel = BlenderViewModeInternal::GetSnapKindLabel(HoverSnapBaseKind);
 		State.AccentColor = BlenderViewModeInternal::ColorSnapBase;
 		State.HeaderText = FString::Printf(
-			TEXT("%s  [%s]"),
+			TEXT("%s  [%s%s%s]"),
 			bIsMove ? TEXT("PICK SNAP BASE") : TEXT("PICK TEMP PIVOT"),
+			bObbModeActive ? TEXT("OBB · ") : TEXT(""),
+			bObbBoxLocked ? TEXT("LOCKED · ") : TEXT(""),
 			(KindLabel && *KindLabel) ? KindLabel : TEXT("Point"));
 		State.SubText = FString::Printf(
-			TEXT("Hover Vertex / Control / Surface · LMB Confirm · %s / RMB / Esc Back"),
+			TEXT("Hover %s · LMB Confirm · %s / RMB / Esc Back"),
+			bObbModeActive ? TEXT("OBB Corner / Edge / Face · Hold Ctrl Lock Box") : TEXT("Vertex / Control / Surface"),
 			*SnapBaseKeyName);
+
+		AddProjectedObbWireframe(
+			bObbBoxLocked ? FLinearColor(1.0f, 0.84f, 0.22f, 0.96f) : FLinearColor(1.0f, 0.65f, 0.16f, 0.68f),
+			bObbBoxLocked ? 2.4f : 1.35f);
 
 		FVector2D BaseLocal;
 		if (ProjectWorldToOverlayLocal(TransformViewportClient, HoverSnapBaseWorld, BaseLocal))
@@ -4376,11 +5270,18 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 		{
 			if (bHasActiveSnapTarget)
 			{
-				State.HeaderText += FString::Printf(TEXT("   [SNAP: %s]"), BlenderViewModeInternal::GetSnapKindLabel(ActiveSnapTargetKind));
+				State.HeaderText += FString::Printf(TEXT("   [SNAP: %s%s%s]"),
+					bObbModeActive ? TEXT("OBB · ") : TEXT(""),
+					bObbBoxLocked ? TEXT("LOCKED · ") : TEXT(""),
+					BlenderViewModeInternal::GetSnapKindLabel(ActiveSnapTargetKind));
 			}
 			else
 			{
-				State.HeaderText += bHasCustomSnapBase ? TEXT("   [SNAP READY]") : TEXT("   [PIVOT SNAP]");
+				State.HeaderText += bObbModeActive
+					? (bObbBoxLocked
+						? TEXT("   [OBB BOX LOCKED]")
+						: (bHasCustomSnapBase ? TEXT("   [OBB SNAP READY]") : TEXT("   [OBB PIVOT SNAP]")))
+					: (bHasCustomSnapBase ? TEXT("   [SNAP READY]") : TEXT("   [PIVOT SNAP]"));
 			}
 		}
 		else
@@ -4389,7 +5290,8 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 			{
 				State.HeaderText += TEXT("   [SNAP PAUSED]");
 			}
-			if (NumericInput.IsEmpty() && FSnappingUtils::IsSnapToGridEnabled() && GEditor)
+			const ULevelEditorViewportSettings* ViewportSettings = GetDefault<ULevelEditorViewportSettings>();
+			if (NumericInput.IsEmpty() && ViewportSettings && ViewportSettings->GridEnabled && GEditor)
 			{
 				State.HeaderText += FString::Printf(TEXT("   [GRID %.4gcm]"), GEditor->GetGridSize());
 			}
@@ -4433,14 +5335,17 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	if (TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase)
 	{
 		State.SubText = FString::Printf(
-			TEXT("%s/%s(Y)/%s Axis · %s Repick Base · Hold Ctrl Pause Snap · LMB/Enter Confirm · RMB/Esc Cancel"),
-			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName);
+			TEXT("%s/%s(Y)/%s Axis · %s Repick Base · %s · LMB/Enter Confirm · RMB/Esc Cancel"),
+			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName,
+			bObbModeActive ? TEXT("Hold Ctrl Lock Box") : TEXT("Hold Ctrl Pause Snap"));
 	}
 	else if (TransformMode == EBlenderTransformMode::Translate)
 	{
 		State.SubText = FString::Printf(
-			TEXT("%s/%s(Y)/%s Axis (2x Local) · Hold Ctrl Pivot Snap · %s Snap Base · 0-9 Value · LMB/Enter Confirm"),
-			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName);
+			TEXT("%s/%s(Y)/%s Axis (2x Local) · %s · %s Snap Base · 0-9 Value · LMB/Enter Confirm"),
+			*XKeyName, *YKeyName, *ZKeyName,
+			bObbModeActive ? TEXT("Hold Ctrl Lock & Snap Box") : TEXT("Hold Ctrl Pivot Snap"),
+			*SnapBaseKeyName);
 	}
 	else
 	{
@@ -4450,10 +5355,14 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	}
 
 	// Helper to project an infinite 3D guide line through PivotWorld safely (clipped in front of camera near plane)
-	FGeometry SurfaceGeom;
-	const bool bHasSurfaceGeom = BlenderViewModeInternal::GetRenderSurfaceGeometry(TransformViewportClient, SurfaceGeom);
-	const FVector2D ViewLocalSize = bHasSurfaceGeom ? SurfaceGeom.GetLocalSize() : FVector2D(1920.0, 1080.0);
 	const double LineExtend = ViewLocalSize.Size() * 1.5;
+
+	if (IsMoveTargetSnapActive())
+	{
+		AddProjectedObbWireframe(
+			bObbBoxLocked ? FLinearColor(0.20f, 1.0f, 0.72f, 0.96f) : FLinearColor(0.24f, 0.92f, 0.48f, 0.68f),
+			bObbBoxLocked ? 2.4f : 1.35f);
+	}
 
 	auto AddProjectedAxisLine = [&](const FVector& AxisDir, const FLinearColor& Color, float Thickness, bool bDashed)
 	{
@@ -4925,7 +5834,12 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		// Sub-mode: Picking Snap Base / Temp Pivot (B key)
 		if (bPickingSnapBase)
 		{
-			bPendingModalMoveUpdate = false;
+			FlushPendingModalMoveUpdate();
+			if (Key == EKeys::LeftControl || Key == EKeys::RightControl)
+			{
+				UpdatePickSnapBase(SlateApp.GetCursorPos(), /*bCtrlHeld=*/true);
+				return false;
+			}
 			if (MatchesKey(CancelKey) || (Settings && MatchesKey(Settings->SnapBaseKey)))
 			{
 				CancelPickSnapBase();
@@ -4950,12 +5864,17 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		}
 
 		// Holding Ctrl during modal transform:
-		// - G without B: activates Pivot -> Target snapping
-		// - G after B: temporarily pauses Target snapping
+		// - OBB Mode (G or G->B): locks onto the currently hovered/hit OBB until released (1.6x snap tolerance)
+		// - Standard Mesh Mode: G activates Pivot->Target snap; G->B temporarily pauses snap
 		// - R / S: inverts UE native Rotation / Scale snap toggle
 		if (Key == EKeys::LeftControl || Key == EKeys::RightControl)
 		{
+			const bool bWasCtrlHeld = bCtrlHeldDuringTransform;
 			bCtrlHeldDuringTransform = true;
+			if (!bWasCtrlHeld && !bHasLockedSnapObb)
+			{
+				TryLockHoverSnapObb();
+			}
 			if (IsMoveTargetSnapActive() && IsEditorViewportValid(TransformViewportClient))
 			{
 				bHasActiveSnapTarget = ProbeSnapPoint(
@@ -4969,6 +5888,7 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 			{
 				bHasActiveSnapTarget = false;
 				ActiveSnapTargetKind = EBlenderSnapKind::None;
+				bHasHoverSnapObb = false;
 			}
 			if (NumericInput.IsEmpty())
 			{
@@ -5109,11 +6029,21 @@ bool FBlenderViewModeInputProcessor::HandleKeyUpEvent(FSlateApplication& SlateAp
 		return false;
 	}
 
+	// Releasing Ctrl during B-key base picking immediately unlocks the OBB and re-probes under cursor
+	if (TransformMode != EBlenderTransformMode::None && bPickingSnapBase &&
+		(Key == EKeys::LeftControl || Key == EKeys::RightControl))
+	{
+		FlushPendingModalMoveUpdate();
+		UpdatePickSnapBase(SlateApp.GetCursorPos(), /*bCtrlHeld=*/false);
+		return false;
+	}
+
 	if (TransformMode != EBlenderTransformMode::None && !bPickingSnapBase &&
 		(Key == EKeys::LeftControl || Key == EKeys::RightControl))
 	{
 		FlushPendingModalMoveUpdate();
 		bCtrlHeldDuringTransform = false;
+		ClearLockedSnapObb();
 		if (IsMoveTargetSnapActive() && IsEditorViewportValid(TransformViewportClient))
 		{
 			bHasActiveSnapTarget = ProbeSnapPoint(
@@ -5127,6 +6057,7 @@ bool FBlenderViewModeInputProcessor::HandleKeyUpEvent(FSlateApplication& SlateAp
 		{
 			bHasActiveSnapTarget = false;
 			ActiveSnapTargetKind = EBlenderSnapKind::None;
+			bHasHoverSnapObb = false;
 		}
 		if (NumericInput.IsEmpty())
 		{

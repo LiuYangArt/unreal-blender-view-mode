@@ -147,9 +147,11 @@ private:
 
 	// --- Dynamic Snap Base / Temporary Pivot (B key) ---
 	void BeginPickSnapBase(const FVector2D& CursorScreenPos);
-	void UpdatePickSnapBase(const FVector2D& CursorScreenPos);
+	void UpdatePickSnapBase(const FVector2D& CursorScreenPos, bool bCtrlHeld);
 	void ConfirmPickSnapBase(const FVector2D& CursorScreenPos);
 	void CancelPickSnapBase();
+	void ClearLockedSnapObb();
+	void TryLockHoverSnapObb();
 	bool ProbeSnapPoint(
 		FEditorViewportClient* VC,
 		const FVector2D& ScreenPos,
@@ -229,6 +231,23 @@ private:
 	FVector ActiveSnapTargetWorld = FVector::ZeroVector;
 	EBlenderSnapKind ActiveSnapTargetKind = EBlenderSnapKind::None;
 	bool bCtrlHeldDuringTransform = false;
+
+	// Live oriented bounding box (OBB) wireframe preview & Ctrl-hold lock state
+	mutable bool bHasHoverSnapObb = false;
+	mutable FTransform HoverSnapObbTransform = FTransform::Identity;
+	mutable FBox HoverSnapObbLocalBox = FBox(ForceInit);
+	mutable FVector HoverSnapObbCorners[8] = {
+		FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector,
+		FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector
+	};
+
+	mutable bool bHasLockedSnapObb = false;
+	mutable FTransform LockedSnapObbTransform = FTransform::Identity;
+	mutable FBox LockedSnapObbLocalBox = FBox(ForceInit);
+	mutable FVector LockedSnapObbCorners[8] = {
+		FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector,
+		FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector
+	};
 
 	TArray<FControlSnapshot> ControlSnapshots;
 	TArray<FActorSnapshot> ActorSnapshots;

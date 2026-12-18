@@ -247,7 +247,11 @@ void FUnrealBlenderViewModeModule::ExtendViewportToolbar(FName MenuName)
 				&UBlenderViewModeSettings::bSnapToControlRig);
 			MenuBuilder.EndSection();
 
-			MenuBuilder.BeginSection(TEXT("SnapFilters"), LOCTEXT("SnapFiltersHeading", "Snap Filters"));
+			MenuBuilder.BeginSection(TEXT("SnapFilters"), LOCTEXT("SnapFiltersHeading", "Snap Mode & Filters"));
+			AddSnapToggle(
+				LOCTEXT("SnapBoundingBoxLabel", "Bounding Box Mode (OBB)"),
+				LOCTEXT("SnapBoundingBoxTip", "Snap only to each object's oriented bounding box (rotates with object; uses per-instance/per-component OBB inside PackedLevelActors & ISMs) with live 3D wireframe preview."),
+				&UBlenderViewModeSettings::bSnapToBoundingBox);
 			AddSnapToggle(
 				LOCTEXT("SnapIgnoreTranslucentDecalsLabel", "Ignore Translucent & Decals"),
 				LOCTEXT("SnapIgnoreTranslucentDecalsTip", "Pass through and ignore Mesh Decals (Deferred Decal materials) and translucent/additive meshes when snapping. Selected meshes still snap to themselves during B-key base picking."),

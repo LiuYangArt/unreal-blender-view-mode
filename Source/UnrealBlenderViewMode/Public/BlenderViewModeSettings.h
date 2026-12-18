@@ -174,6 +174,10 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
 	bool bIgnoreTranslucentAndDecalsWhenSnapping = true;
 
+	/** Snap only to oriented bounding boxes (8 corners, 12 edges, 12 edge centers, 6 faces) that rotate with each object/instance (uses per-instance/per-component OBB inside PackedLevelActor/LevelInstance). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
+	bool bSnapToBoundingBox = false;
+
 	/** Precision multiplier when holding Shift during modal transform. */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform", meta = (ClampMin = "0.01", ClampMax = "0.5"))
 	float PrecisionMultiplier = 0.1f;
