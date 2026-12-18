@@ -1190,7 +1190,7 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 	bHasActiveSnapTarget = false;
 	ActiveSnapTargetWorld = FVector::ZeroVector;
 	ActiveSnapTargetKind = EBlenderSnapKind::None;
-	bCtrlSnapPaused = false;
+	bCtrlHeldDuringTransform = false;
 
 	TransformLastScreenPos = CursorScreenPos;
 	ScreenToViewportPixel(VC, CursorScreenPos, TransformStartPixel);
@@ -2159,7 +2159,7 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 	}
 	TransformLastScreenPos = CursorScreenPos;
 
-	bCtrlSnapPaused = bCtrlHeld;
+	bCtrlHeldDuringTransform = bCtrlHeld;
 
 	const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
 	const double Precision = (bShiftHeld && Settings) ? static_cast<double>(Settings->PrecisionMultiplier) : 1.0;
@@ -2185,8 +2185,10 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 	const double CurDist = CurFromPivot.Size();
 	AccumulatedScaleDist += (CurDist - PrevDist) * Precision;
 
-	// Auto target snapping after B-key base pick during Move (hold Ctrl to temporarily pause snapping)
-	if (TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase && !bCtrlSnapPaused && NumericInput.IsEmpty())
+	// Move target snapping:
+	// - Normal G: active while holding Ctrl (snaps Pivot -> Target)
+	// - After G->B: active automatically when NOT holding Ctrl (snaps SnapBase -> Target; Ctrl pauses)
+	if (IsMoveTargetSnapActive())
 	{
 		bHasActiveSnapTarget = ProbeSnapPoint(
 			TransformViewportClient,
@@ -2206,6 +2208,82 @@ void FBlenderViewModeInputProcessor::UpdateModalTransform(const FVector2D& Curso
 		ApplyModalTransformFromState(/*bFinalCommit=*/false);
 	}
 	RefreshOverlay();
+}
+
+bool FBlenderViewModeInputProcessor::IsMoveTargetSnapActive() const
+{
+	return TransformMode == EBlenderTransformMode::Translate
+		&& !bPickingSnapBase
+		&& NumericInput.IsEmpty()
+		&& (bHasCustomSnapBase != bCtrlHeldDuringTransform);
+}
+
+bool FBlenderViewModeInputProcessor::IsRotateGridSnapActive() const
+{
+	return TransformMode == EBlenderTransformMode::Rotate
+		&& !bPickingSnapBase
+		&& NumericInput.IsEmpty()
+		&& (FSnappingUtils::IsRotationSnapEnabled() != bCtrlHeldDuringTransform);
+}
+
+bool FBlenderViewModeInputProcessor::IsScaleGridSnapActive() const
+{
+	return TransformMode == EBlenderTransformMode::Scale
+		&& !bPickingSnapBase
+		&& NumericInput.IsEmpty()
+		&& (FSnappingUtils::IsScaleSnapEnabled() != bCtrlHeldDuringTransform);
+}
+
+FVector FBlenderViewModeInputProcessor::ApplyMoveGridSnap(const FVector& DeltaWorld) const
+{
+	if (!GEditor || !FSnappingUtils::IsSnapToGridEnabled())
+	{
+		return DeltaWorld;
+	}
+
+	const double Grid = static_cast<double>(GEditor->GetGridSize());
+	if (Grid <= KINDA_SMALL_NUMBER)
+	{
+		return DeltaWorld;
+	}
+
+	auto Quantize = [Grid](double Val) -> double
+	{
+		return FMath::RoundToDouble(Val / Grid) * Grid;
+	};
+
+	if (AxisConstraint == EBlenderAxisConstraint::AxisX ||
+		AxisConstraint == EBlenderAxisConstraint::AxisY ||
+		AxisConstraint == EBlenderAxisConstraint::AxisZ)
+	{
+		const FVector AxisDir = GetConstraintAxisWorld(AxisConstraint, ConstraintSpace);
+		const double Proj = FVector::DotProduct(DeltaWorld, AxisDir);
+		return AxisDir * Quantize(Proj);
+	}
+
+	if (AxisConstraint == EBlenderAxisConstraint::PlaneYZ ||
+		AxisConstraint == EBlenderAxisConstraint::PlaneXZ ||
+		AxisConstraint == EBlenderAxisConstraint::PlaneXY)
+	{
+		EBlenderAxisConstraint FirstAxis = EBlenderAxisConstraint::AxisX;
+		EBlenderAxisConstraint SecondAxis = EBlenderAxisConstraint::AxisY;
+		if (AxisConstraint == EBlenderAxisConstraint::PlaneYZ)
+		{
+			FirstAxis = EBlenderAxisConstraint::AxisY;
+			SecondAxis = EBlenderAxisConstraint::AxisZ;
+		}
+		else if (AxisConstraint == EBlenderAxisConstraint::PlaneXZ)
+		{
+			FirstAxis = EBlenderAxisConstraint::AxisX;
+			SecondAxis = EBlenderAxisConstraint::AxisZ;
+		}
+		const FVector DirA = GetConstraintAxisWorld(FirstAxis, ConstraintSpace);
+		const FVector DirB = GetConstraintAxisWorld(SecondAxis, ConstraintSpace);
+		return DirA * Quantize(FVector::DotProduct(DeltaWorld, DirA))
+			+ DirB * Quantize(FVector::DotProduct(DeltaWorld, DirB));
+	}
+
+	return FVector(Quantize(DeltaWorld.X), Quantize(DeltaWorld.Y), Quantize(DeltaWorld.Z));
 }
 
 FVector FBlenderViewModeInputProcessor::GetConstraintAxisWorld(EBlenderAxisConstraint Axis, EBlenderConstraintSpace Space) const
@@ -2303,10 +2381,13 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 		return DeltaWorld;
 	};
 
-	// Snap Base -> Target snap delta (when B-key base is set and Ctrl isn't pausing snap)
-	if (bHasCustomSnapBase && !bCtrlSnapPaused && bHasActiveSnapTarget)
+	// Target snap delta:
+	// - Normal G + Ctrl: snaps PivotWorld -> ActiveSnapTargetWorld
+	// - G -> B (without Ctrl): snaps SnapBaseWorld -> ActiveSnapTargetWorld
+	if (IsMoveTargetSnapActive() && bHasActiveSnapTarget)
 	{
-		const FVector RawDelta = ActiveSnapTargetWorld - SnapBaseWorld;
+		const FVector AnchorWorld = bHasCustomSnapBase ? SnapBaseWorld : PivotWorld;
+		const FVector RawDelta = ActiveSnapTargetWorld - AnchorWorld;
 		if (AxisConstraint == EBlenderAxisConstraint::AxisX ||
 			AxisConstraint == EBlenderAxisConstraint::AxisY ||
 			AxisConstraint == EBlenderAxisConstraint::AxisZ)
@@ -2342,7 +2423,7 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 
 	if (AxisConstraint == EBlenderAxisConstraint::None)
 	{
-		return RecordMouseMoveDirection(CamPlaneDelta);
+		return ApplyMoveGridSnap(RecordMouseMoveDirection(CamPlaneDelta));
 	}
 
 	if (AxisConstraint == EBlenderAxisConstraint::AxisX ||
@@ -2356,10 +2437,10 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 			BlenderViewModeInternal::ClosestPointOnLineToRay(PivotWorld, AxisDir, StartOrigin, StartDir, bPerspective, S0) &&
 			BlenderViewModeInternal::ClosestPointOnLineToRay(PivotWorld, AxisDir, CurOrigin, CurDir, bPerspective, S1))
 		{
-			return RecordMouseMoveDirection(AxisDir * (S1 - S0));
+			return ApplyMoveGridSnap(RecordMouseMoveDirection(AxisDir * (S1 - S0)));
 		}
 		// Grazing-angle fallback: project screen-plane delta onto axis
-		return RecordMouseMoveDirection(AxisDir * FVector::DotProduct(CamPlaneDelta, AxisDir));
+		return ApplyMoveGridSnap(RecordMouseMoveDirection(AxisDir * FVector::DotProduct(CamPlaneDelta, AxisDir)));
 	}
 
 	// Plane constraint (PlaneYZ / PlaneXZ / PlaneXY)
@@ -2369,11 +2450,11 @@ FVector FBlenderViewModeInputProcessor::ComputeMoveDeltaWorld(FEditorViewportCli
 		BlenderViewModeInternal::IntersectRayWithPlane(StartOrigin, StartDir, PivotWorld, ExcludedNormal, bPerspective, StartPlaneHit) &&
 		BlenderViewModeInternal::IntersectRayWithPlane(CurOrigin, CurDir, PivotWorld, ExcludedNormal, bPerspective, CurPlaneHit))
 	{
-		return RecordMouseMoveDirection(CurPlaneHit - StartPlaneHit);
+		return ApplyMoveGridSnap(RecordMouseMoveDirection(CurPlaneHit - StartPlaneHit));
 	}
 
 	// Edge-on fallback: project screen-plane delta onto the constraint plane
-	return RecordMouseMoveDirection(CamPlaneDelta - ExcludedNormal * FVector::DotProduct(CamPlaneDelta, ExcludedNormal));
+	return ApplyMoveGridSnap(RecordMouseMoveDirection(CamPlaneDelta - ExcludedNormal * FVector::DotProduct(CamPlaneDelta, ExcludedNormal)));
 }
 
 void FBlenderViewModeInputProcessor::ComputeRotateAxisAndAngleDeg(
@@ -2419,6 +2500,15 @@ void FBlenderViewModeInputProcessor::ComputeRotateAxisAndAngleDeg(
 		BlenderViewModeInternal::GMouseDirState.RotateSign = (OutAngleDeg >= 0.0) ? 1.0 : -1.0;
 		BlenderViewModeInternal::GMouseDirState.bHasRotateDir = true;
 	}
+
+	// UE native rotation grid snap (Ctrl acts as Blender-style invert toggle)
+	if (IsRotateGridSnapActive() && GEditor)
+	{
+		const FRotator RotGrid = GEditor->GetRotGridSize();
+		const double StepDeg = (RotGrid.Yaw > KINDA_SMALL_NUMBER) ? static_cast<double>(RotGrid.Yaw) :
+			((RotGrid.Pitch > KINDA_SMALL_NUMBER) ? static_cast<double>(RotGrid.Pitch) : 10.0);
+		OutAngleDeg = FMath::RoundToDouble(OutAngleDeg / StepDeg) * StepDeg;
+	}
 }
 
 FVector FBlenderViewModeInputProcessor::ComputeScaleFactors() const
@@ -2432,6 +2522,16 @@ FVector FBlenderViewModeInputProcessor::ComputeScaleFactors() const
 	else
 	{
 		Scalar = FMath::Clamp(AccumulatedScaleDist / FMath::Max(25.0, StartScaleDist), 0.01, 100.0);
+
+		// UE native scale grid snap (Ctrl acts as Blender-style invert toggle)
+		if (IsScaleGridSnapActive() && GEditor)
+		{
+			const double StepScale = static_cast<double>(GEditor->GetScaleGridSize());
+			if (StepScale > KINDA_SMALL_NUMBER)
+			{
+				Scalar = FMath::Max(StepScale, FMath::RoundToDouble(Scalar / StepScale) * StepScale);
+			}
+		}
 	}
 
 	switch (AxisConstraint)
@@ -2484,10 +2584,8 @@ void FBlenderViewModeInputProcessor::ApplyModalTransformFromState(bool bFinalCom
 	{
 		ScaleFactors = ComputeScaleFactors();
 		LastDisplayedVector = ScaleFactors;
-		double NumericVal = 0.0;
-		LastDisplayedScalar = TryParseNumericValue(NumericVal)
-			? NumericVal
-			: FMath::Clamp(AccumulatedScaleDist / FMath::Max(25.0, StartScaleDist), 0.01, 100.0);
+		LastDisplayedScalar = (AxisConstraint == EBlenderAxisConstraint::AxisY) ? ScaleFactors.Y :
+			((AxisConstraint == EBlenderAxisConstraint::AxisZ) ? ScaleFactors.Z : ScaleFactors.X);
 	}
 
 	auto ComputeNewWorldTransform = [&](const FTransform& InitialWorld) -> FTransform
@@ -2623,7 +2721,7 @@ void FBlenderViewModeInputProcessor::ConfirmModalTransform()
 	bPickingSnapBase = false;
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
-	bCtrlSnapPaused = false;
+	bCtrlHeldDuringTransform = false;
 	ControlSnapshots.Reset();
 	ActorSnapshots.Reset();
 	ComponentSnapshots.Reset();
@@ -2715,7 +2813,7 @@ void FBlenderViewModeInputProcessor::CancelModalTransform()
 	bPickingSnapBase = false;
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
-	bCtrlSnapPaused = false;
+	bCtrlHeldDuringTransform = false;
 	ControlSnapshots.Reset();
 	ActorSnapshots.Reset();
 	ComponentSnapshots.Reset();
@@ -3025,26 +3123,53 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 	}
 
 	State.HeaderText = FString::Printf(TEXT("%s%s   %s"), *ModeStr, *AxisStr, *ValueStr);
-	if (bHasCustomSnapBase)
+	if (TransformMode == EBlenderTransformMode::Translate)
 	{
-		if (TransformMode == EBlenderTransformMode::Translate)
+		if (IsMoveTargetSnapActive())
 		{
-			if (bCtrlSnapPaused)
-			{
-				State.HeaderText += TEXT("   [SNAP PAUSED]");
-			}
-			else if (bHasActiveSnapTarget)
+			if (bHasActiveSnapTarget)
 			{
 				State.HeaderText += FString::Printf(TEXT("   [SNAP: %s]"), BlenderViewModeInternal::GetSnapKindLabel(ActiveSnapTargetKind));
 			}
 			else
 			{
-				State.HeaderText += TEXT("   [SNAP READY]");
+				State.HeaderText += bHasCustomSnapBase ? TEXT("   [SNAP READY]") : TEXT("   [PIVOT SNAP]");
 			}
 		}
 		else
 		{
+			if (bHasCustomSnapBase && bCtrlHeldDuringTransform)
+			{
+				State.HeaderText += TEXT("   [SNAP PAUSED]");
+			}
+			if (NumericInput.IsEmpty() && FSnappingUtils::IsSnapToGridEnabled() && GEditor)
+			{
+				State.HeaderText += FString::Printf(TEXT("   [GRID %.4gcm]"), GEditor->GetGridSize());
+			}
+		}
+	}
+	else if (TransformMode == EBlenderTransformMode::Rotate)
+	{
+		if (bHasCustomSnapBase)
+		{
 			State.HeaderText += TEXT("   [TEMP PIVOT]");
+		}
+		if (IsRotateGridSnapActive() && GEditor)
+		{
+			const FRotator RotGrid = GEditor->GetRotGridSize();
+			const float StepDeg = (RotGrid.Yaw > KINDA_SMALL_NUMBER) ? RotGrid.Yaw : RotGrid.Pitch;
+			State.HeaderText += FString::Printf(TEXT("   [SNAP %.4g°]"), StepDeg);
+		}
+	}
+	else if (TransformMode == EBlenderTransformMode::Scale)
+	{
+		if (bHasCustomSnapBase)
+		{
+			State.HeaderText += TEXT("   [TEMP PIVOT]");
+		}
+		if (IsScaleGridSnapActive() && GEditor)
+		{
+			State.HeaderText += FString::Printf(TEXT("   [SNAP %.4gx]"), GEditor->GetScaleGridSize());
 		}
 	}
 	if (!NumericInput.IsEmpty())
@@ -3058,12 +3183,17 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 			TEXT("%s/%s(Y)/%s Axis · %s Repick Base · Hold Ctrl Pause Snap · LMB/Enter Confirm · RMB/Esc Cancel"),
 			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName);
 	}
+	else if (TransformMode == EBlenderTransformMode::Translate)
+	{
+		State.SubText = FString::Printf(
+			TEXT("%s/%s(Y)/%s Axis (2x Local) · Hold Ctrl Pivot Snap · %s Snap Base · 0-9 Value · LMB/Enter Confirm"),
+			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName);
+	}
 	else
 	{
 		State.SubText = FString::Printf(
-			TEXT("%s/%s(Y)/%s Axis (2x Local) · %s %s · 0-9 Value · LMB/Enter Confirm · RMB/Esc Cancel"),
-			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName,
-			(TransformMode == EBlenderTransformMode::Translate) ? TEXT("Snap Base") : TEXT("Temp Pivot"));
+			TEXT("%s/%s(Y)/%s Axis (2x Local) · Hold Ctrl Snap Step · %s Temp Pivot · 0-9 Value · LMB/Enter Confirm"),
+			*XKeyName, *YKeyName, *ZKeyName, *SnapBaseKeyName);
 	}
 
 	// Helper to project an infinite 3D guide line through PivotWorld safely (clipped in front of camera near plane)
@@ -3150,60 +3280,61 @@ void FBlenderViewModeInputProcessor::RefreshOverlay()
 		break;
 	}
 
-	// Custom Snap Base / Temp Pivot & Move Snap Target markers
-	if (bHasCustomSnapBase)
+	// Custom Snap Base / Temp Pivot & Move Snap Target markers (works for both G->B and G+Ctrl Pivot Snap)
+	if (TransformMode == EBlenderTransformMode::Translate)
 	{
-		if (TransformMode == EBlenderTransformMode::Translate)
+		const FVector AnchorWorld = bHasCustomSnapBase ? SnapBaseWorld : PivotWorld;
+		if (bHasCustomSnapBase || IsMoveTargetSnapActive())
 		{
-			const FVector MovedBaseWorld = SnapBaseWorld + LastDisplayedVector;
-			FVector2D MovedBaseLocal;
-			if (ProjectWorldToOverlayLocal(TransformViewportClient, MovedBaseWorld, MovedBaseLocal))
+			const FVector MovedAnchorWorld = AnchorWorld + LastDisplayedVector;
+			FVector2D MovedAnchorLocal;
+			if (ProjectWorldToOverlayLocal(TransformViewportClient, MovedAnchorWorld, MovedAnchorLocal))
 			{
 				FBlenderOverlayMarker BaseMarker;
-				BaseMarker.LocalPos = MovedBaseLocal;
+				BaseMarker.LocalPos = MovedAnchorLocal;
 				BaseMarker.Color = BlenderViewModeInternal::ColorSnapBase;
 				BaseMarker.Radius = 6.5f;
-				BaseMarker.Shape = BlenderViewModeInternal::GetSnapMarkerShape(SnapBaseKind);
-				BaseMarker.Tag = TEXT("BASE");
+				BaseMarker.Shape = bHasCustomSnapBase ? BlenderViewModeInternal::GetSnapMarkerShape(SnapBaseKind) : EBlenderMarkerShape::Diamond;
+				BaseMarker.Tag = bHasCustomSnapBase ? TEXT("BASE") : TEXT("PIVOT");
 				State.Markers.Add(BaseMarker);
 			}
+		}
 
-			if (bHasActiveSnapTarget && !bCtrlSnapPaused)
+		if (IsMoveTargetSnapActive() && bHasActiveSnapTarget)
+		{
+			FVector2D TargetLocal;
+			if (ProjectWorldToOverlayLocal(TransformViewportClient, ActiveSnapTargetWorld, TargetLocal))
 			{
-				FVector2D TargetLocal;
-				if (ProjectWorldToOverlayLocal(TransformViewportClient, ActiveSnapTargetWorld, TargetLocal))
-				{
-					FBlenderOverlayMarker TargetMarker;
-					TargetMarker.LocalPos = TargetLocal;
-					TargetMarker.Color = BlenderViewModeInternal::ColorSnapTarget;
-					TargetMarker.Radius = 8.5f;
-					TargetMarker.Shape = BlenderViewModeInternal::GetSnapMarkerShape(ActiveSnapTargetKind);
-					TargetMarker.Tag = BlenderViewModeInternal::GetSnapKindShortTag(ActiveSnapTargetKind);
-					State.Markers.Add(TargetMarker);
+				FBlenderOverlayMarker TargetMarker;
+				TargetMarker.LocalPos = TargetLocal;
+				TargetMarker.Color = BlenderViewModeInternal::ColorSnapTarget;
+				TargetMarker.Radius = 8.5f;
+				TargetMarker.Shape = BlenderViewModeInternal::GetSnapMarkerShape(ActiveSnapTargetKind);
+				TargetMarker.Tag = BlenderViewModeInternal::GetSnapKindShortTag(ActiveSnapTargetKind);
+				State.Markers.Add(TargetMarker);
 
-					FVector2D OrigBaseLocal;
-					if (ProjectWorldToOverlayLocal(TransformViewportClient, SnapBaseWorld, OrigBaseLocal))
-					{
-						State.bHasTether = true;
-						State.PivotLocalPos = OrigBaseLocal;
-						State.CursorLocalPos = TargetLocal;
-					}
+				FVector2D OrigAnchorLocal;
+				if (ProjectWorldToOverlayLocal(TransformViewportClient, AnchorWorld, OrigAnchorLocal))
+				{
+					State.bHasTether = true;
+					State.PivotLocalPos = OrigAnchorLocal;
+					State.CursorLocalPos = TargetLocal;
 				}
 			}
 		}
-		else
+	}
+	else if (bHasCustomSnapBase)
+	{
+		FVector2D PivotLocal;
+		if (ProjectWorldToOverlayLocal(TransformViewportClient, PivotWorld, PivotLocal))
 		{
-			FVector2D PivotLocal;
-			if (ProjectWorldToOverlayLocal(TransformViewportClient, PivotWorld, PivotLocal))
-			{
-				FBlenderOverlayMarker PivotMarker;
-				PivotMarker.LocalPos = PivotLocal;
-				PivotMarker.Color = BlenderViewModeInternal::ColorSnapBase;
-				PivotMarker.Radius = 7.5f;
-				PivotMarker.Shape = EBlenderMarkerShape::Diamond;
-				PivotMarker.Tag = TEXT("PIVOT");
-				State.Markers.Add(PivotMarker);
-			}
+			FBlenderOverlayMarker PivotMarker;
+			PivotMarker.LocalPos = PivotLocal;
+			PivotMarker.Color = BlenderViewModeInternal::ColorSnapBase;
+			PivotMarker.Radius = 7.5f;
+			PivotMarker.Shape = EBlenderMarkerShape::Diamond;
+			PivotMarker.Tag = TEXT("PIVOT");
+			State.Markers.Add(PivotMarker);
 		}
 	}
 
@@ -3351,15 +3482,33 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 	const FKey SecondaryConfirmKey = Settings ? Settings->SecondaryConfirmKey : EKeys::SpaceBar;
 	const FKey CancelKey = Settings ? Settings->CancelKey : EKeys::Escape;
 
-	// Optional global toggle shortcuts (work outside text boxes)
-	if (Settings && !InKeyEvent.IsRepeat() && !IsTextInputFocused(SlateApp))
+	auto MatchesChord = [&Key, &InKeyEvent](const FInputChord& Chord) -> bool
 	{
-		if (MatchesKey(Settings->ToggleModeKey) && FindActiveViewportForKeyboard(SlateApp) != nullptr)
+		return Chord.IsValidChord()
+			&& Key == Chord.Key
+			&& InKeyEvent.IsControlDown() == Chord.NeedsControl()
+			&& InKeyEvent.IsAltDown() == Chord.NeedsAlt()
+			&& InKeyEvent.IsShiftDown() == Chord.NeedsShift()
+			&& InKeyEvent.IsCommandDown() == Chord.NeedsCommand();
+	};
+
+	// Global toggle shortcuts (guarded: NEVER fire while holding mouse buttons, in text boxes, or during active nav/transform)
+	const bool bSafeForToggleShortcut =
+		Settings &&
+		!InKeyEvent.IsRepeat() &&
+		ActiveNavMode == EBlenderNavMode::None &&
+		TransformMode == EBlenderTransformMode::None &&
+		SlateApp.GetPressedMouseButtons().IsEmpty() &&
+		!IsTextInputFocused(SlateApp);
+
+	if (bSafeForToggleShortcut)
+	{
+		if (MatchesChord(Settings->ToggleModeShortcut) && FindActiveViewportForKeyboard(SlateApp) != nullptr)
 		{
 			Module.ToggleBlenderMode();
 			return true;
 		}
-		if (MatchesKey(Settings->ToggleHideGizmoKey) && FindActiveViewportForKeyboard(SlateApp) != nullptr)
+		if (MatchesChord(Settings->ToggleHideGizmoShortcut) && FindActiveViewportForKeyboard(SlateApp) != nullptr)
 		{
 			Module.ToggleHideGizmo();
 			return true;
@@ -3398,13 +3547,27 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 			return true;
 		}
 
-		// Holding Ctrl while Move + custom Snap Base immediately pauses target snap
-		if ((Key == EKeys::LeftControl || Key == EKeys::RightControl) &&
-			TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase)
+		// Holding Ctrl during modal transform:
+		// - G without B: activates Pivot -> Target snapping
+		// - G after B: temporarily pauses Target snapping
+		// - R / S: inverts UE native Rotation / Scale snap toggle
+		if (Key == EKeys::LeftControl || Key == EKeys::RightControl)
 		{
-			bCtrlSnapPaused = true;
-			bHasActiveSnapTarget = false;
-			ActiveSnapTargetKind = EBlenderSnapKind::None;
+			bCtrlHeldDuringTransform = true;
+			if (IsMoveTargetSnapActive() && IsEditorViewportValid(TransformViewportClient))
+			{
+				bHasActiveSnapTarget = ProbeSnapPoint(
+					TransformViewportClient,
+					SlateApp.GetCursorPos(),
+					/*bIgnoreDraggedTargets=*/true,
+					ActiveSnapTargetWorld,
+					ActiveSnapTargetKind);
+			}
+			else
+			{
+				bHasActiveSnapTarget = false;
+				ActiveSnapTargetKind = EBlenderSnapKind::None;
+			}
 			if (NumericInput.IsEmpty())
 			{
 				ApplyModalTransformFromState(/*bFinalCommit=*/false);
@@ -3536,12 +3699,12 @@ bool FBlenderViewModeInputProcessor::HandleKeyUpEvent(FSlateApplication& SlateAp
 {
 	const FKey Key = InKeyEvent.GetKey();
 
-	// Releasing Ctrl while Move + custom Snap Base immediately resumes target snapping
-	if (TransformMode == EBlenderTransformMode::Translate && bHasCustomSnapBase && !bPickingSnapBase &&
+	// Releasing Ctrl during modal transform immediately updates target / angle / scale snap
+	if (TransformMode != EBlenderTransformMode::None && !bPickingSnapBase &&
 		(Key == EKeys::LeftControl || Key == EKeys::RightControl))
 	{
-		bCtrlSnapPaused = false;
-		if (NumericInput.IsEmpty() && IsEditorViewportValid(TransformViewportClient))
+		bCtrlHeldDuringTransform = false;
+		if (IsMoveTargetSnapActive() && IsEditorViewportValid(TransformViewportClient))
 		{
 			bHasActiveSnapTarget = ProbeSnapPoint(
 				TransformViewportClient,
@@ -3549,6 +3712,14 @@ bool FBlenderViewModeInputProcessor::HandleKeyUpEvent(FSlateApplication& SlateAp
 				/*bIgnoreDraggedTargets=*/true,
 				ActiveSnapTargetWorld,
 				ActiveSnapTargetKind);
+		}
+		else
+		{
+			bHasActiveSnapTarget = false;
+			ActiveSnapTargetKind = EBlenderSnapKind::None;
+		}
+		if (NumericInput.IsEmpty())
+		{
 			ApplyModalTransformFromState(/*bFinalCommit=*/false);
 		}
 		RefreshOverlay();

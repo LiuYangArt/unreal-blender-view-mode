@@ -11,14 +11,14 @@ public class UnrealBlenderViewMode : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
-			"DeveloperSettings"
+			"DeveloperSettings",
+			"InputCore",
+			"Slate"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new[]
 		{
 			"ApplicationCore",
-			"InputCore",
-			"Slate",
 			"SlateCore",
 			"UnrealEd",
 			"EditorFramework",

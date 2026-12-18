@@ -163,6 +163,10 @@ private:
 	void RefreshOverlay();
 
 	// --- Transform Math helpers ---
+	bool IsMoveTargetSnapActive() const;
+	bool IsRotateGridSnapActive() const;
+	bool IsScaleGridSnapActive() const;
+	FVector ApplyMoveGridSnap(const FVector& DeltaWorld) const;
 	FVector GetConstraintAxisWorld(EBlenderAxisConstraint Axis, EBlenderConstraintSpace Space) const;
 	FVector ComputeMoveDeltaWorld(FEditorViewportClient* VC) const;
 	void ComputeRotateAxisAndAngleDeg(FEditorViewportClient* VC, FVector& OutAxisWorld, double& OutAngleDeg) const;
@@ -219,7 +223,7 @@ private:
 	bool bHasActiveSnapTarget = false;
 	FVector ActiveSnapTargetWorld = FVector::ZeroVector;
 	EBlenderSnapKind ActiveSnapTargetKind = EBlenderSnapKind::None;
-	bool bCtrlSnapPaused = false;
+	bool bCtrlHeldDuringTransform = false;
 
 	TArray<FControlSnapshot> ControlSnapshots;
 	TArray<FActorSnapshot> ActorSnapshots;

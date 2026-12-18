@@ -4,7 +4,7 @@ Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewp
 
 ## Features (Phase 1)
 
-- **Toolbar Toggle**: One-click `Blender` toggle button, `Hide Gizmo` toggle button, and Blender-style `Snap ▾` element popover (`Vertex` / `Edge` / `Edge Center` / `Face` / `Control Rig Control`) on Level Viewport (`LevelEditor.ViewportToolbar`) and Persona Animation Viewport (`AnimationEditor.ViewportToolbar`). When toggled off, 100% native UE controls and transform gizmo are restored.
+- **Toolbar Toggle**: One-click `Blender` toggle button (default viewport shortcut **`Alt+W`**, customizable `FInputChord` in Editor Preferences and safely ignored while holding mouse buttons or typing in text fields), `Hide Gizmo` toggle button, and Blender-style `Snap ▾` element popover (`Vertex` / `Edge` / `Edge Center` / `Face` / `Control Rig Control`) on Level Viewport (`LevelEditor.ViewportToolbar`) and Persona Animation Viewport (`AnimationEditor.ViewportToolbar`). When toggled off, 100% native UE controls and transform gizmo are restored.
 - **Viewport Navigation** (matches Blender Turntable + Auto Depth + Emulate 3-Button Alt):
   - **Orbit (Turntable)**: `Alt + LMB` or `MMB`
   - **Pan**: `Alt + Shift + LMB` or `Shift + MMB`
@@ -14,6 +14,9 @@ Standalone Unreal Engine 5.9+ Editor-only plugin bringing Blender-style 3D viewp
   - **`X` / `V` or `Y` / `Z`**: Lock single axis (1st press Global → 2nd press Local → 3rd press Free; both `V` and `Y` work for Y-axis out of the box, and every hotkey is customizable in **Edit → Editor Preferences → Plugins → Blender View Mode**)
   - **`Shift + X / V / Y / Z`**: Lock plane perpendicular to axis
   - **`C`**: Clear active axis constraint
+  - **UE Native Grid / Angle / Scale Snapping & `Ctrl` Target Snap**:
+    - **`G` (Move)**: Automatically obeys UE's viewport Position Grid toggle & step (incremental quantization); hold **`Ctrl`** to snap the object's Pivot directly onto scene vertices / edges / edge centers / faces / controls (using the `Snap ▾` menu)
+    - **`R` (Rotate) / `S` (Scale)**: Obeys UE's viewport Rotation (`10°`, etc.) and Scale (`0.25`, etc.) snap toggles, with **`Ctrl`** acting as a Blender-style temporary invert toggle (hold `Ctrl` to temporarily enable snap when the UE button is off, or temporarily pause snap when the UE button is on)
   - **`B` (Set Snap Base / Temporary Pivot)**:
     - In **`G` (Move)**: Pick a vertex, Control Rig control, or surface point on your selection as the snap base, then automatically snap that exact point to any other scene vertex / surface / control (combinable with `X/V/Z` axis locks; hold `Ctrl` to pause target snapping)
     - In **`R` (Rotate) / `S` (Scale)**: Pick any vertex / control / surface point as a temporary rotation/scaling pivot for the current transform

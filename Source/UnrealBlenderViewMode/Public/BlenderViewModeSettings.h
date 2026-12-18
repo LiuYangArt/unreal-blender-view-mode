@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DeveloperSettings.h"
+#include "Framework/Commands/InputChord.h"
 #include "InputCoreTypes.h"
 #include "BlenderViewModeSettings.generated.h"
 
@@ -29,13 +30,13 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "General")
 	bool bHideGizmoWhenEnabled = true;
 
-	/** Optional shortcut key to toggle Blender View Mode from the viewport. Default: None (use toolbar button). */
+	/** Shortcut chord to toggle Blender View Mode from a 3D viewport (default Alt+W; ignored while holding mouse buttons or typing in text fields). */
 	UPROPERTY(EditAnywhere, Config, Category = "General|Keys")
-	FKey ToggleModeKey = EKeys::Invalid;
+	FInputChord ToggleModeShortcut = FInputChord(EKeys::W, EModifierKey::Alt);
 
-	/** Optional shortcut key to toggle Hide Gizmo from the viewport. Default: None (use toolbar button). */
+	/** Optional shortcut chord to toggle Hide Gizmo from a 3D viewport. Default: None (use toolbar button). */
 	UPROPERTY(EditAnywhere, Config, Category = "General|Keys")
-	FKey ToggleHideGizmoKey = EKeys::Invalid;
+	FInputChord ToggleHideGizmoShortcut;
 
 	// --- Navigation ---
 

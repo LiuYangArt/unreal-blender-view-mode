@@ -162,13 +162,14 @@ void FUnrealBlenderViewModeModule::ExtendViewportToolbar(FName MenuName)
 			FIsActionChecked::CreateRaw(this, &FUnrealBlenderViewModeModule::IsBlenderModeEnabled)),
 		LOCTEXT("BlenderModeLabel", "Blender"),
 		LOCTEXT("BlenderModeTooltip",
-			"Toggle Blender View Mode:\n"
+			"Toggle Blender View Mode (Default Shortcut: Alt+W in 3D viewport):\n"
 			"• Orbit: Alt+LMB / MMB (Turntable + Auto Depth)\n"
 			"• Pan: Alt+Shift+LMB / Shift+MMB\n"
 			"• Zoom: Alt+Ctrl+LMB / Ctrl+MMB / Wheel\n"
 			"• Modal Transform: G / R / S  +  X / V(Y) / Z Axis Lock  +  B Set Snap Base / Temp Pivot  +  Numeric Input\n"
+			"• Snap: G obeys UE Position Grid (Hold Ctrl = Pivot Target Snap); R/S Hold Ctrl toggles UE Rotation/Scale Snap\n"
 			"• Clear Transform: Alt+G / Alt+R / Alt+S\n"
-			"(Configure keys & sensitivity in Editor Preferences → Plugins → Blender View Mode)"),
+			"(Configure all keys & sensitivity in Editor Preferences → Plugins → Blender View Mode)"),
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("EditorViewport.TranslateMode")),
 		EUserInterfaceActionType::ToggleButton);
 
