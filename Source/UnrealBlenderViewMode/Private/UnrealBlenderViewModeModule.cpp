@@ -247,6 +247,13 @@ void FUnrealBlenderViewModeModule::ExtendViewportToolbar(FName MenuName)
 				&UBlenderViewModeSettings::bSnapToControlRig);
 			MenuBuilder.EndSection();
 
+			MenuBuilder.BeginSection(TEXT("SnapFilters"), LOCTEXT("SnapFiltersHeading", "Snap Filters"));
+			AddSnapToggle(
+				LOCTEXT("SnapIgnoreTranslucentDecalsLabel", "Ignore Translucent & Decals"),
+				LOCTEXT("SnapIgnoreTranslucentDecalsTip", "Pass through and ignore Mesh Decals (Deferred Decal materials) and translucent/additive meshes when snapping. Selected meshes still snap to themselves during B-key base picking."),
+				&UBlenderViewModeSettings::bIgnoreTranslucentAndDecalsWhenSnapping);
+			MenuBuilder.EndSection();
+
 			return MenuBuilder.MakeWidget();
 		}),
 		LOCTEXT("SnapMenuLabel", "Snap"),

@@ -4,7 +4,9 @@
 #include "BlenderViewportOverlay.h"
 #include "UnrealBlenderViewModeModule.h"
 
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
+#include "Components/SkinnedMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "ControlRig.h"
 #include "EditMode/ControlRigEditMode.h"
@@ -17,9 +19,15 @@
 #include "EngineUtils.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"
 #include "Layout/WidgetPath.h"
 #include "IControlRigObjectBinding.h"
 #include "LevelEditorViewport.h"
+#include "MaterialDomain.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialInterface.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkinWeightVertexBuffer.h"
 #include "Rigs/RigHierarchy.h"
 #include "Runtime/Launch/Resources/Version.h"
 #include "Units/Execution/RigUnit_BeginExecution.h"
@@ -34,6 +42,12 @@
 #include "Widgets/SWindow.h"
 
 #define LOCTEXT_NAMESPACE "FBlenderViewModeInputProcessor"
+
+static TAutoConsoleVariable<int32> CVarBlenderViewModeLogSnapPerf(
+	TEXT("BlenderViewMode.LogSnapPerf"),
+	0,
+	TEXT("When > 0, logs periodic average/max ProbeSnapPoint timings (ms) to the Output Log."),
+	ECVF_Default);
 
 namespace BlenderViewModeInternal
 {
@@ -326,6 +340,78 @@ namespace BlenderViewModeInternal
 		return FTransform::Identity;
 	}
 
+	static bool IsMaterialIgnoredForSnap(const UMaterialInterface* MatInterface)
+	{
+		if (!MatInterface)
+		{
+			return false;
+		}
+		const UMaterial* BaseMat = MatInterface->GetMaterial();
+		if (BaseMat && BaseMat->MaterialDomain == MD_DeferredDecal)
+		{
+			return true;
+		}
+		const EBlendMode BlendMode = MatInterface->GetBlendMode();
+		return (BlendMode != BLEND_Opaque && BlendMode != BLEND_Masked);
+	}
+
+	static bool IsEntirePrimitiveIgnoredForSnap(const UPrimitiveComponent* Prim)
+	{
+		if (!Prim)
+		{
+			return false;
+		}
+		const int32 NumMats = Prim->GetNumMaterials();
+		if (NumMats <= 0)
+		{
+			return false;
+		}
+		bool bHasAnyValidMat = false;
+		for (int32 i = 0; i < NumMats; ++i)
+		{
+			if (const UMaterialInterface* Mat = Prim->GetMaterial(i))
+			{
+				bHasAnyValidMat = true;
+				if (!IsMaterialIgnoredForSnap(Mat))
+				{
+					return false;
+				}
+			}
+		}
+		return bHasAnyValidMat;
+	}
+
+	static bool IsHitSurfaceIgnoredForSnap(const FHitResult& Hit)
+	{
+		const UPrimitiveComponent* Prim = Hit.GetComponent();
+		if (!Prim)
+		{
+			return false;
+		}
+		if (!Prim->IsVisible())
+		{
+			return true;
+		}
+		if (const AActor* Owner = Prim->GetOwner())
+		{
+			if (Owner->IsHiddenEd())
+			{
+				return true;
+			}
+		}
+
+		if (Hit.FaceIndex != INDEX_NONE)
+		{
+			int32 SectionIndex = INDEX_NONE;
+			if (const UMaterialInterface* FaceMat = Prim->GetMaterialFromCollisionFaceIndex(Hit.FaceIndex, SectionIndex))
+			{
+				return IsMaterialIgnoredForSnap(FaceMat);
+			}
+		}
+
+		return IsEntirePrimitiveIgnoredForSnap(Prim);
+	}
+
 	static bool IsTextWidgetType(const FName& TypeName)
 	{
 		static const TSet<FName> TextWidgetTypes = {
@@ -421,6 +507,10 @@ void FBlenderViewModeInputProcessor::Tick(const float DeltaTime, FSlateApplicati
 		if (!IsEditorViewportValid(TransformViewportClient) || !Module.IsBlenderModeEnabled())
 		{
 			CancelModalTransform();
+		}
+		else if (bPendingModalMoveUpdate)
+		{
+			FlushPendingModalMoveUpdate();
 		}
 	}
 }
@@ -1345,6 +1435,15 @@ bool FBlenderViewModeInputProcessor::BeginModalTransform(
 	ActiveSnapTargetKind = EBlenderSnapKind::None;
 	bCtrlHeldDuringTransform = false;
 
+	bPendingModalMoveUpdate = false;
+	PendingModalCursorScreenPos = CursorScreenPos;
+	bPendingModalShiftHeld = false;
+	bPendingModalCtrlHeld = false;
+
+	RebuildIgnoredTargetsCache();
+	ResetPreviewTransformCache();
+	SkinnedSnapCache.Reset();
+
 	TransformLastScreenPos = CursorScreenPos;
 	ScreenToViewportPixel(VC, CursorScreenPos, TransformStartPixel);
 	TransformEffectivePixel = TransformStartPixel;
@@ -1426,6 +1525,74 @@ void FBlenderViewModeInputProcessor::RestoreTargetsToInitialPoseForPreview()
 	{
 		TransformViewportClient->Invalidate(false, false);
 	}
+
+	ResetPreviewTransformCache();
+	SkinnedSnapCache.Reset();
+}
+
+void FBlenderViewModeInputProcessor::RebuildIgnoredTargetsCache()
+{
+	CachedIgnoredActors.Reset();
+	CachedIgnoredControls.Reset();
+
+	auto AddActorHierarchy = [this](AActor* RootActor)
+	{
+		if (!RootActor)
+		{
+			return;
+		}
+		CachedIgnoredActors.Add(RootActor);
+		TArray<AActor*> AttachedActors;
+		RootActor->GetAttachedActors(AttachedActors, /*bResetArray=*/false, /*bRecursivelyIncludeAttachedActors=*/true);
+		for (AActor* Child : AttachedActors)
+		{
+			if (Child)
+			{
+				CachedIgnoredActors.Add(Child);
+			}
+		}
+	};
+
+	for (const FActorSnapshot& Snap : ActorSnapshots)
+	{
+		AddActorHierarchy(Snap.Actor.Get());
+	}
+	for (const FComponentSnapshot& Snap : ComponentSnapshots)
+	{
+		if (USceneComponent* Comp = Snap.Component.Get())
+		{
+			AddActorHierarchy(Comp->GetOwner());
+		}
+	}
+	for (const FControlSnapshot& Snap : ControlSnapshots)
+	{
+		CachedIgnoredControls.Add(Snap.Key);
+	}
+}
+
+void FBlenderViewModeInputProcessor::ResetPreviewTransformCache()
+{
+	bHasLastAppliedPreview = false;
+	LastAppliedPreviewMode = EBlenderTransformMode::None;
+	LastAppliedMoveDelta = FVector::ZeroVector;
+	LastAppliedRotAxis = FVector::ZAxisVector;
+	LastAppliedRotAngleDeg = 0.0;
+	LastAppliedScaleFactors = FVector::OneVector;
+	LastAppliedPivotWorld = FVector::ZeroVector;
+}
+
+void FBlenderViewModeInputProcessor::FlushPendingModalMoveUpdate()
+{
+	if (!bPendingModalMoveUpdate)
+	{
+		return;
+	}
+
+	bPendingModalMoveUpdate = false;
+	if (TransformMode != EBlenderTransformMode::None)
+	{
+		UpdateModalTransform(PendingModalCursorScreenPos, bPendingModalShiftHeld, bPendingModalCtrlHeld);
+	}
 }
 
 const FBlenderViewModeInputProcessor::FCachedMeshSnapGeometry* FBlenderViewModeInputProcessor::GetOrBuildMeshSnapGeometry(UStaticMesh* StaticMesh) const
@@ -1437,13 +1604,41 @@ const FBlenderViewModeInputProcessor::FCachedMeshSnapGeometry* FBlenderViewModeI
 
 	if (const FCachedMeshSnapGeometry* Found = MeshSnapCache.Find(StaticMesh))
 	{
+		Found->LastUsedStamp = ++MeshSnapCacheUseCounter;
 		return Found;
 	}
 
-	// Keep cache bounded
-	if (MeshSnapCache.Num() >= 64)
+	// Prune stale weak keys and apply LRU eviction when cache reaches capacity (256 meshes)
+	constexpr int32 MaxMeshCacheEntries = 256;
+	if (MeshSnapCache.Num() >= MaxMeshCacheEntries)
 	{
-		MeshSnapCache.Reset();
+		for (auto It = MeshSnapCache.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid())
+			{
+				It.RemoveCurrent();
+			}
+		}
+
+		if (MeshSnapCache.Num() >= MaxMeshCacheEntries)
+		{
+			TArray<TPair<uint64, TWeakObjectPtr<UStaticMesh>>> EntriesByAge;
+			EntriesByAge.Reserve(MeshSnapCache.Num());
+			for (const TPair<TWeakObjectPtr<UStaticMesh>, FCachedMeshSnapGeometry>& Pair : MeshSnapCache)
+			{
+				EntriesByAge.Emplace(Pair.Value.LastUsedStamp, Pair.Key);
+			}
+			EntriesByAge.Sort([](const TPair<uint64, TWeakObjectPtr<UStaticMesh>>& A, const TPair<uint64, TWeakObjectPtr<UStaticMesh>>& B)
+			{
+				return A.Key < B.Key;
+			});
+
+			const int32 NumToEvict = FMath::Min(64, EntriesByAge.Num());
+			for (int32 i = 0; i < NumToEvict; ++i)
+			{
+				MeshSnapCache.Remove(EntriesByAge[i].Value);
+			}
+		}
 	}
 
 	const TIndirectArray<FStaticMeshLODResources>& LODs = StaticMesh->GetRenderData()->LODResources;
@@ -1489,6 +1684,7 @@ const FBlenderViewModeInputProcessor::FCachedMeshSnapGeometry* FBlenderViewModeI
 		else
 		{
 			const int32 NewIdx = Geom.UniqueVertices.Add(P);
+			Geom.LocalBounds += P;
 			QuantizedToUnique.Add(Key, NewIdx);
 			RawToUnique[v] = NewIdx;
 		}
@@ -1571,7 +1767,251 @@ const FBlenderViewModeInputProcessor::FCachedMeshSnapGeometry* FBlenderViewModeI
 		}
 	}
 
+	// Build compact CSR 3D uniform spatial grid for medium/large meshes so queries stay O(local) instead of O(N)
+	constexpr int32 SpatialGridVertexThreshold = 256;
+	if (Geom.UniqueVertices.Num() > SpatialGridVertexThreshold && Geom.LocalBounds.IsValid)
+	{
+		const FVector3f Size = Geom.LocalBounds.GetSize();
+		const float MaxAxis = FMath::Max3(Size.X, Size.Y, Size.Z);
+		if (MaxAxis > KINDA_SMALL_NUMBER)
+		{
+			constexpr int32 MaxDimPerAxis = 16;
+			const float TargetCellSize = MaxAxis / static_cast<float>(MaxDimPerAxis);
+			Geom.GridDims.X = FMath::Clamp(FMath::CeilToInt(Size.X / TargetCellSize), 1, MaxDimPerAxis);
+			Geom.GridDims.Y = FMath::Clamp(FMath::CeilToInt(Size.Y / TargetCellSize), 1, MaxDimPerAxis);
+			Geom.GridDims.Z = FMath::Clamp(FMath::CeilToInt(Size.Z / TargetCellSize), 1, MaxDimPerAxis);
+
+			Geom.InvCellSize.X = (Size.X > KINDA_SMALL_NUMBER) ? (static_cast<float>(Geom.GridDims.X) / Size.X) : 0.0f;
+			Geom.InvCellSize.Y = (Size.Y > KINDA_SMALL_NUMBER) ? (static_cast<float>(Geom.GridDims.Y) / Size.Y) : 0.0f;
+			Geom.InvCellSize.Z = (Size.Z > KINDA_SMALL_NUMBER) ? (static_cast<float>(Geom.GridDims.Z) / Size.Z) : 0.0f;
+
+			const int32 DimX = Geom.GridDims.X;
+			const int32 DimY = Geom.GridDims.Y;
+			const int32 DimZ = Geom.GridDims.Z;
+			const int32 NumCells = DimX * DimY * DimZ;
+
+			auto PosToCellCoord = [&](const FVector3f& P) -> FIntVector
+			{
+				const FVector3f Rel = P - Geom.LocalBounds.Min;
+				return FIntVector(
+					FMath::Clamp(FMath::FloorToInt(Rel.X * Geom.InvCellSize.X), 0, DimX - 1),
+					FMath::Clamp(FMath::FloorToInt(Rel.Y * Geom.InvCellSize.Y), 0, DimY - 1),
+					FMath::Clamp(FMath::FloorToInt(Rel.Z * Geom.InvCellSize.Z), 0, DimZ - 1));
+			};
+			auto CellIndex = [DimX, DimY](int32 CX, int32 CY, int32 CZ) -> int32
+			{
+				return (CZ * DimY + CY) * DimX + CX;
+			};
+
+			// 1. Vertex CSR grid
+			TArray<int32> VertCounts;
+			VertCounts.SetNumZeroed(NumCells);
+			TArray<int32> VertCellMap;
+			VertCellMap.SetNumUninitialized(Geom.UniqueVertices.Num());
+
+			for (int32 vi = 0; vi < Geom.UniqueVertices.Num(); ++vi)
+			{
+				const FIntVector C = PosToCellCoord(Geom.UniqueVertices[vi]);
+				const int32 Flat = CellIndex(C.X, C.Y, C.Z);
+				VertCellMap[vi] = Flat;
+				++VertCounts[Flat];
+			}
+
+			Geom.VertCellOffsets.SetNumUninitialized(NumCells + 1);
+			int32 RunningVertOffset = 0;
+			for (int32 c = 0; c < NumCells; ++c)
+			{
+				Geom.VertCellOffsets[c] = RunningVertOffset;
+				RunningVertOffset += VertCounts[c];
+			}
+			Geom.VertCellOffsets[NumCells] = RunningVertOffset;
+			Geom.VertCellIndices.SetNumUninitialized(RunningVertOffset);
+
+			TArray<int32> WriteCursor = Geom.VertCellOffsets;
+			for (int32 vi = 0; vi < Geom.UniqueVertices.Num(); ++vi)
+			{
+				const int32 Flat = VertCellMap[vi];
+				Geom.VertCellIndices[WriteCursor[Flat]++] = vi;
+			}
+
+			// 2. Edge CSR grid (long spanning edges go to LargeEdges so long wall rims never miss)
+			constexpr int32 MaxCellsPerEdge = 24;
+			TArray<int32> EdgeCounts;
+			EdgeCounts.SetNumZeroed(NumCells);
+			TArray<FIntVector> EdgeMinCells;
+			TArray<FIntVector> EdgeMaxCells;
+			TArray<uint8> EdgeInGrid;
+			const int32 NumEdges = Geom.SharpEdges.Num();
+			EdgeMinCells.SetNumUninitialized(NumEdges);
+			EdgeMaxCells.SetNumUninitialized(NumEdges);
+			EdgeInGrid.SetNumZeroed(NumEdges);
+
+			for (int32 ei = 0; ei < NumEdges; ++ei)
+			{
+				const TPair<int32, int32>& E = Geom.SharpEdges[ei];
+				const FIntVector CA = PosToCellCoord(Geom.UniqueVertices[E.Key]);
+				const FIntVector CB = PosToCellCoord(Geom.UniqueVertices[E.Value]);
+				const FIntVector MinC(FMath::Min(CA.X, CB.X), FMath::Min(CA.Y, CB.Y), FMath::Min(CA.Z, CB.Z));
+				const FIntVector MaxC(FMath::Max(CA.X, CB.X), FMath::Max(CA.Y, CB.Y), FMath::Max(CA.Z, CB.Z));
+				const int32 SpanCells = (MaxC.X - MinC.X + 1) * (MaxC.Y - MinC.Y + 1) * (MaxC.Z - MinC.Z + 1);
+
+				if (SpanCells <= MaxCellsPerEdge)
+				{
+					EdgeMinCells[ei] = MinC;
+					EdgeMaxCells[ei] = MaxC;
+					EdgeInGrid[ei] = 1;
+					for (int32 cz = MinC.Z; cz <= MaxC.Z; ++cz)
+					{
+						for (int32 cy = MinC.Y; cy <= MaxC.Y; ++cy)
+						{
+							for (int32 cx = MinC.X; cx <= MaxC.X; ++cx)
+							{
+								++EdgeCounts[CellIndex(cx, cy, cz)];
+							}
+						}
+					}
+				}
+				else
+				{
+					Geom.LargeEdges.Add(ei);
+				}
+			}
+
+			Geom.EdgeCellOffsets.SetNumUninitialized(NumCells + 1);
+			int32 RunningEdgeOffset = 0;
+			for (int32 c = 0; c < NumCells; ++c)
+			{
+				Geom.EdgeCellOffsets[c] = RunningEdgeOffset;
+				RunningEdgeOffset += EdgeCounts[c];
+			}
+			Geom.EdgeCellOffsets[NumCells] = RunningEdgeOffset;
+			Geom.EdgeCellIndices.SetNumUninitialized(RunningEdgeOffset);
+
+			TArray<int32> EdgeWriteCursor = Geom.EdgeCellOffsets;
+			for (int32 ei = 0; ei < NumEdges; ++ei)
+			{
+				if (!EdgeInGrid[ei])
+				{
+					continue;
+				}
+				const FIntVector& MinC = EdgeMinCells[ei];
+				const FIntVector& MaxC = EdgeMaxCells[ei];
+				for (int32 cz = MinC.Z; cz <= MaxC.Z; ++cz)
+				{
+					for (int32 cy = MinC.Y; cy <= MaxC.Y; ++cy)
+					{
+						for (int32 cx = MinC.X; cx <= MaxC.X; ++cx)
+						{
+							const int32 Flat = CellIndex(cx, cy, cz);
+							Geom.EdgeCellIndices[EdgeWriteCursor[Flat]++] = ei;
+						}
+					}
+				}
+			}
+
+			Geom.bHasSpatialGrid = true;
+		}
+	}
+
+	Geom.LastUsedStamp = ++MeshSnapCacheUseCounter;
 	return &MeshSnapCache.Add(StaticMesh, MoveTemp(Geom));
+}
+
+const FBlenderViewModeInputProcessor::FCachedSkinnedSnapGeometry* FBlenderViewModeInputProcessor::GetOrBuildSkinnedSnapGeometry(USkinnedMeshComponent* SkinnedComp) const
+{
+	if (!SkinnedComp)
+	{
+		return nullptr;
+	}
+
+	FSkeletalMeshRenderData* RenderData = SkinnedComp->GetSkeletalMeshRenderData();
+	if (!RenderData || RenderData->LODRenderData.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	const bool bAllowSessionReuse = ControlSnapshots.IsEmpty();
+	if (const FCachedSkinnedSnapGeometry* Existing = SkinnedSnapCache.Find(SkinnedComp))
+	{
+		if (bAllowSessionReuse || Existing->CachedFrameNumber == GFrameCounter)
+		{
+			Existing->LastUsedStamp = ++SkinnedSnapCacheUseCounter;
+			return Existing;
+		}
+	}
+
+	// Keep skinned cache bounded (8 components max)
+	constexpr int32 MaxSkinnedCacheEntries = 8;
+	if (SkinnedSnapCache.Num() >= MaxSkinnedCacheEntries && !SkinnedSnapCache.Contains(SkinnedComp))
+	{
+		TWeakObjectPtr<USkinnedMeshComponent> OldestKey;
+		uint64 OldestStamp = MAX_uint64;
+		for (const TPair<TWeakObjectPtr<USkinnedMeshComponent>, FCachedSkinnedSnapGeometry>& Pair : SkinnedSnapCache)
+		{
+			if (!Pair.Key.IsValid())
+			{
+				OldestKey = Pair.Key;
+				break;
+			}
+			if (Pair.Value.LastUsedStamp < OldestStamp)
+			{
+				OldestStamp = Pair.Value.LastUsedStamp;
+				OldestKey = Pair.Key;
+			}
+		}
+		if (OldestKey.IsValid() || SkinnedSnapCache.Contains(OldestKey))
+		{
+			SkinnedSnapCache.Remove(OldestKey);
+		}
+	}
+
+	int32 ChosenLODIdx = 0;
+	constexpr uint32 MaxSkinnedVerts = 16000;
+	if (RenderData->LODRenderData[0].StaticVertexBuffers.PositionVertexBuffer.GetNumVertices() > MaxSkinnedVerts)
+	{
+		for (int32 i = 1; i < RenderData->LODRenderData.Num(); ++i)
+		{
+			ChosenLODIdx = i;
+			if (RenderData->LODRenderData[i].StaticVertexBuffers.PositionVertexBuffer.GetNumVertices() <= MaxSkinnedVerts)
+			{
+				break;
+			}
+		}
+	}
+
+	const FSkeletalMeshLODRenderData& LODData = RenderData->LODRenderData[ChosenLODIdx];
+	const FSkinWeightVertexBuffer* SkinWeightBuffer = SkinnedComp->GetSkinWeightBuffer(ChosenLODIdx);
+	if (!SkinWeightBuffer)
+	{
+		return nullptr;
+	}
+
+	TArray<FMatrix44f> RefToLocals;
+	SkinnedComp->CacheRefToLocalMatrices(RefToLocals);
+	if (RefToLocals.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	FCachedSkinnedSnapGeometry& Entry = SkinnedSnapCache.FindOrAdd(SkinnedComp);
+	Entry.SkinnedPositions.Reset();
+	USkinnedMeshComponent::ComputeSkinnedPositions(SkinnedComp, Entry.SkinnedPositions, RefToLocals, LODData, *SkinWeightBuffer);
+	if (Entry.SkinnedPositions.IsEmpty())
+	{
+		SkinnedSnapCache.Remove(SkinnedComp);
+		return nullptr;
+	}
+
+	FBox3f Bounds(ForceInit);
+	for (const FVector3f& P : Entry.SkinnedPositions)
+	{
+		Bounds += P;
+	}
+	Entry.LocalBounds = Bounds;
+	Entry.ChosenLOD = ChosenLODIdx;
+	Entry.CachedFrameNumber = GFrameCounter;
+	Entry.LastUsedStamp = ++SkinnedSnapCacheUseCounter;
+	return &Entry;
 }
 
 bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
@@ -1581,6 +2021,29 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 	FVector& OutWorldPos,
 	EBlenderSnapKind& OutKind) const
 {
+	const double PerfStartTimeSec = (CVarBlenderViewModeLogSnapPerf.GetValueOnGameThread() > 0) ? FPlatformTime::Seconds() : 0.0;
+	auto LogPerfIfEnabled = [PerfStartTimeSec]()
+	{
+		if (PerfStartTimeSec <= 0.0)
+		{
+			return;
+		}
+		static double AccumMs = 0.0;
+		static double MaxMs = 0.0;
+		static int32 SampleCount = 0;
+		const double ElapsedMs = (FPlatformTime::Seconds() - PerfStartTimeSec) * 1000.0;
+		AccumMs += ElapsedMs;
+		MaxMs = FMath::Max(MaxMs, ElapsedMs);
+		if (++SampleCount >= 30)
+		{
+			UE_LOG(LogTemp, Log, TEXT("[BlenderViewMode] ProbeSnapPoint (30 samples): avg=%.3f ms, max=%.3f ms"),
+				AccumMs / static_cast<double>(SampleCount), MaxMs);
+			AccumMs = 0.0;
+			MaxMs = 0.0;
+			SampleCount = 0;
+		}
+	};
+
 	OutKind = EBlenderSnapKind::None;
 	if (!IsEditorViewportValid(VC) || !VC->GetScene())
 	{
@@ -1594,6 +2057,7 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 	const bool bWantEdgeCenter = !Settings || Settings->bSnapToEdgeCenter;
 	const bool bWantFace = !Settings || Settings->bSnapToFace;
 	const bool bWantControl = !Settings || Settings->bSnapToControlRig;
+	const bool bIgnoreTranslucentAndDecals = !Settings || Settings->bIgnoreTranslucentAndDecalsWhenSnapping;
 
 	FVector2D PixelPos;
 	if (!ScreenToViewportPixel(VC, ScreenPos, PixelPos))
@@ -1613,6 +2077,7 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 		return false;
 	}
 	const FVector2D PixelToLocal(LocalSize.X / static_cast<double>(ViewportSize.X), LocalSize.Y / static_cast<double>(ViewportSize.Y));
+	const FVector2D LocalToPixel(static_cast<double>(ViewportSize.X) / LocalSize.X, static_cast<double>(ViewportSize.Y) / LocalSize.Y);
 	const FVector2D CursorLocal = HostGeom.AbsoluteToLocal(ScreenPos);
 
 	// Compute FSceneView ONCE for all projections in this probe (fast & consistent)
@@ -1652,223 +2117,747 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 	SceneView->DeprojectFVector2D(PixelPos, RayOrigin, RayDir);
 	RayDir.Normalize();
 
-	// Collect actors to ignore when probing a Move snap destination (prevents self-snapping)
-	TSet<TWeakObjectPtr<AActor>> ActorsToIgnore;
-	TSet<FRigElementKey> IgnoredControls;
-	if (bIgnoreDraggedTargets)
+	// Compute exact projection-independent world search radius per unit depth (perspective) or constant (ortho)
+	const double SnapRadiusPx = SnapRadiusLocal * FMath::Max(LocalToPixel.X, LocalToPixel.Y);
+	double PerspectiveConeTan = 0.03;
+	double OrthoWorldRadius = 50.0;
 	{
-		auto AddActorHierarchy = [&ActorsToIgnore](AActor* RootActor)
+		FVector RightOrigin, RightDir, DownOrigin, DownDir;
+		SceneView->DeprojectFVector2D(PixelPos + FVector2D(1.0, 0.0), RightOrigin, RightDir);
+		SceneView->DeprojectFVector2D(PixelPos + FVector2D(0.0, 1.0), DownOrigin, DownDir);
+		if (bPerspective)
 		{
-			if (!RootActor)
-			{
-				return;
-			}
-			ActorsToIgnore.Add(RootActor);
-			TArray<AActor*> AttachedActors;
-			RootActor->GetAttachedActors(AttachedActors, /*bResetArray=*/false, /*bRecursivelyIncludeAttachedActors=*/true);
-			for (AActor* Child : AttachedActors)
-			{
-				if (Child)
-				{
-					ActorsToIgnore.Add(Child);
-				}
-			}
-		};
-
-		for (const FActorSnapshot& Snap : ActorSnapshots)
-		{
-			AddActorHierarchy(Snap.Actor.Get());
+			RightDir.Normalize();
+			DownDir.Normalize();
+			const double RadPerPx = FMath::Max((RightDir - RayDir).Size(), (DownDir - RayDir).Size());
+			PerspectiveConeTan = FMath::Clamp(RadPerPx * SnapRadiusPx * 1.45, 0.002, 0.5);
 		}
-		for (const FComponentSnapshot& Snap : ComponentSnapshots)
+		else
 		{
-			if (USceneComponent* Comp = Snap.Component.Get())
-			{
-				AddActorHierarchy(Comp->GetOwner());
-			}
-		}
-		for (const FControlSnapshot& Snap : ControlSnapshots)
-		{
-			IgnoredControls.Add(Snap.Key);
+			const double UnitsPerPx = FMath::Max((RightOrigin - RayOrigin).Size(), (DownOrigin - RayOrigin).Size());
+			OrthoWorldRadius = FMath::Max(1.0, UnitsPerPx * SnapRadiusPx * 1.45);
 		}
 	}
 
-	// 1. Complex visibility ray trace under cursor
+	// Fast 2D screen-space AABB rejection for components (skips 95%+ irrelevant subcomponents in multi-mesh Blueprints)
+	auto IsWorldBoxNearCursor = [&](const FBox& WorldBox) -> bool
+	{
+		if (!WorldBox.IsValid)
+		{
+			return false;
+		}
+		if (bPerspective && WorldBox.IsInsideOrOn(ViewLoc))
+		{
+			return true;
+		}
+		const FVector& BMin = WorldBox.Min;
+		const FVector& BMax = WorldBox.Max;
+		const FVector Corners[8] =
+		{
+			FVector(BMin.X, BMin.Y, BMin.Z),
+			FVector(BMax.X, BMin.Y, BMin.Z),
+			FVector(BMin.X, BMax.Y, BMin.Z),
+			FVector(BMax.X, BMax.Y, BMin.Z),
+			FVector(BMin.X, BMin.Y, BMax.Z),
+			FVector(BMax.X, BMin.Y, BMax.Z),
+			FVector(BMin.X, BMax.Y, BMax.Z),
+			FVector(BMax.X, BMax.Y, BMax.Z)
+		};
+
+		double MinX = TNumericLimits<double>::Max();
+		double MinY = TNumericLimits<double>::Max();
+		double MaxX = TNumericLimits<double>::Lowest();
+		double MaxY = TNumericLimits<double>::Lowest();
+		int32 ValidCount = 0;
+		for (int32 i = 0; i < 8; ++i)
+		{
+			FVector2D L;
+			double D = 0.0;
+			if (ProjectLocal(Corners[i], L, D))
+			{
+				MinX = FMath::Min(MinX, L.X);
+				MinY = FMath::Min(MinY, L.Y);
+				MaxX = FMath::Max(MaxX, L.X);
+				MaxY = FMath::Max(MaxY, L.Y);
+				++ValidCount;
+			}
+		}
+		if (ValidCount == 0)
+		{
+			return false;
+		}
+		// If partially behind camera plane, conservatively allow it
+		if (bPerspective && ValidCount < 8)
+		{
+			return true;
+		}
+		const double Pad = SnapRadiusLocal + 4.0;
+		return !(CursorLocal.X < MinX - Pad || CursorLocal.X > MaxX + Pad ||
+		         CursorLocal.Y < MinY - Pad || CursorLocal.Y > MaxY + Pad);
+	};
+
+	// 1. Pure-CPU complex visibility ray trace under cursor (ZERO GetHitProxy / GPU readback stall!)
+	// Supports iterative pass-through for Mesh Decals (MD_DeferredDecal) & translucent/additive cards even when set to Block Visibility.
 	FHitResult SurfaceHit;
 	bool bHasSurfaceHit = false;
 	double SurfaceHitDepth = TNumericLimits<double>::Max();
-	if (UWorld* World = VC->GetWorld())
+	UWorld* World = VC->GetWorld();
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(BlenderSnapBase), /*bTraceComplex=*/true);
+	TraceParams.bReturnFaceIndex = bIgnoreTranslucentAndDecals;
+	if (bIgnoreDraggedTargets)
 	{
-		FCollisionQueryParams Params(SCENE_QUERY_STAT(BlenderSnapBase), /*bTraceComplex=*/true);
-		for (const TWeakObjectPtr<AActor>& IgnoredActor : ActorsToIgnore)
+		for (const TWeakObjectPtr<AActor>& IgnoredActor : CachedIgnoredActors)
 		{
 			if (AActor* Actor = IgnoredActor.Get())
 			{
-				Params.AddIgnoredActor(Actor);
+				TraceParams.AddIgnoredActor(Actor);
 			}
 		}
-		bHasSurfaceHit = World->LineTraceSingleByChannel(
-			SurfaceHit,
-			RayOrigin,
-			RayOrigin + RayDir * 100000.0,
-			ECC_Visibility,
-			Params);
+	}
+
+	auto IsOwnedBySelection = [&](const UPrimitiveComponent* Prim) -> bool
+	{
+		if (!Prim)
+		{
+			return false;
+		}
+		if (AActor* Owner = Prim->GetOwner())
+		{
+			return CachedIgnoredActors.Contains(Owner);
+		}
+		return false;
+	};
+
+	auto TraceFirstValidSurface = [&](const FVector& StartPos, const FVector& Dir, FHitResult& OutHit) -> bool
+	{
+		if (!World)
+		{
+			return false;
+		}
+		FCollisionQueryParams LocalParams = TraceParams;
+		FVector CurStart = StartPos;
+		double RemainingDist = 100000.0;
+		constexpr int32 MaxPassThroughSteps = 8;
+
+		for (int32 Step = 0; Step < MaxPassThroughSteps; ++Step)
+		{
+			FHitResult StepHit;
+			if (!World->LineTraceSingleByChannel(StepHit, CurStart, CurStart + Dir * RemainingDist, ECC_Visibility, LocalParams))
+			{
+				return false;
+			}
+
+			UPrimitiveComponent* HitPrim = StepHit.GetComponent();
+			const bool bExemptSelected = !bIgnoreDraggedTargets && IsOwnedBySelection(HitPrim);
+			const bool bHiddenPrim = HitPrim && (!HitPrim->IsVisible() || (HitPrim->GetOwner() && HitPrim->GetOwner()->IsHiddenEd()));
+			const bool bFilteredByMat = bIgnoreTranslucentAndDecals && !bExemptSelected && BlenderViewModeInternal::IsHitSurfaceIgnoredForSnap(StepHit);
+
+			if (!bHiddenPrim && !bFilteredByMat)
+			{
+				OutHit = StepHit;
+				return true;
+			}
+
+			if (HitPrim && (bHiddenPrim || BlenderViewModeInternal::IsEntirePrimitiveIgnoredForSnap(HitPrim)))
+			{
+				LocalParams.AddIgnoredComponent(HitPrim);
+			}
+
+			const double Advance = FMath::Max(static_cast<double>(StepHit.Distance) + 0.5, 0.5);
+			RemainingDist -= Advance;
+			if (RemainingDist <= 1.0)
+			{
+				return false;
+			}
+			CurStart = StepHit.ImpactPoint + Dir * 0.5;
+		}
+		return false;
+	};
+
+	if (World)
+	{
+		bHasSurfaceHit = TraceFirstValidSurface(RayOrigin, RayDir, SurfaceHit);
 		if (bHasSurfaceHit)
 		{
 			SurfaceHitDepth = FVector::DotProduct(SurfaceHit.ImpactPoint - ViewLoc, ViewForward);
 		}
 	}
 
-	// 2. Gather candidate StaticMeshComponents (hit mesh + selected meshes when picking base + HitProxy actor)
-	TArray<const UStaticMeshComponent*> CandidateSMCs;
-	auto AddActorSMCs = [&](const AActor* Actor)
+	// 2. Gather bounded candidate StaticMesh & SkinnedMesh components (pure CPU, ISM-aware, 2D bounds culled)
+	struct FSnapStaticMeshCandidate
 	{
-		if (!Actor || Actor->IsHiddenEd() || (bIgnoreDraggedTargets && ActorsToIgnore.Contains(const_cast<AActor*>(Actor))))
+		const UStaticMeshComponent* SMC = nullptr;
+		FTransform WorldTransform = FTransform::Identity;
+		bool bDirectHit = false;
+		FVector DirectHitWorldPos = FVector::ZeroVector;
+		int32 InstanceItem = INDEX_NONE;
+	};
+	struct FSnapSkinnedMeshCandidate
+	{
+		USkinnedMeshComponent* SkinnedComp = nullptr;
+		bool bDirectHit = false;
+		FVector DirectHitWorldPos = FVector::ZeroVector;
+	};
+
+	TArray<FSnapStaticMeshCandidate, TInlineAllocator<8>> CandidateSMCs;
+	TArray<FSnapSkinnedMeshCandidate, TInlineAllocator<4>> CandidateSkinned;
+	constexpr int32 MaxCandidateSMCs = 8;
+	constexpr int32 MaxCandidateSkinned = 4;
+
+	auto TryAddSMC = [&](const UStaticMeshComponent* SMC, const FTransform& WorldXform, int32 InstanceItem, bool bDirectHit, const FVector& HitPos, bool bSkipBoundsTest, bool bAllowFilteredMaterial)
+	{
+		if (!SMC || !SMC->IsVisible() || !SMC->GetStaticMesh())
 		{
 			return;
 		}
-		TInlineComponentArray<UStaticMeshComponent*> SMCs(Actor);
-		for (const UStaticMeshComponent* SMC : SMCs)
+		if (bIgnoreTranslucentAndDecals && !bAllowFilteredMaterial && BlenderViewModeInternal::IsEntirePrimitiveIgnoredForSnap(SMC))
 		{
-			if (SMC && SMC->IsVisible() && SMC->GetStaticMesh())
+			return;
+		}
+		for (FSnapStaticMeshCandidate& Existing : CandidateSMCs)
+		{
+			if (Existing.SMC == SMC && Existing.InstanceItem == InstanceItem)
 			{
-				CandidateSMCs.AddUnique(SMC);
+				if (bDirectHit && !Existing.bDirectHit)
+				{
+					Existing.bDirectHit = true;
+					Existing.DirectHitWorldPos = HitPos;
+				}
+				return;
+			}
+		}
+		if (CandidateSMCs.Num() >= MaxCandidateSMCs)
+		{
+			return;
+		}
+		if (!bSkipBoundsTest)
+		{
+			const FBox WorldBox = (InstanceItem != INDEX_NONE)
+				? SMC->GetStaticMesh()->GetBoundingBox().TransformBy(WorldXform)
+				: SMC->Bounds.GetBox();
+			if (!IsWorldBoxNearCursor(WorldBox))
+			{
+				return;
+			}
+		}
+		FSnapStaticMeshCandidate& Added = CandidateSMCs.AddDefaulted_GetRef();
+		Added.SMC = SMC;
+		Added.WorldTransform = WorldXform;
+		Added.bDirectHit = bDirectHit;
+		Added.DirectHitWorldPos = HitPos;
+		Added.InstanceItem = InstanceItem;
+	};
+
+	auto TryAddSkinned = [&](USkinnedMeshComponent* SkinnedComp, bool bDirectHit, const FVector& HitPos, bool bSkipBoundsTest, bool bAllowFilteredMaterial)
+	{
+		if (!SkinnedComp || !SkinnedComp->IsVisible() || !SkinnedComp->GetSkeletalMeshRenderData())
+		{
+			return;
+		}
+		if (bIgnoreTranslucentAndDecals && !bAllowFilteredMaterial && BlenderViewModeInternal::IsEntirePrimitiveIgnoredForSnap(SkinnedComp))
+		{
+			return;
+		}
+		for (FSnapSkinnedMeshCandidate& Existing : CandidateSkinned)
+		{
+			if (Existing.SkinnedComp == SkinnedComp)
+			{
+				if (bDirectHit && !Existing.bDirectHit)
+				{
+					Existing.bDirectHit = true;
+					Existing.DirectHitWorldPos = HitPos;
+				}
+				return;
+			}
+		}
+		if (CandidateSkinned.Num() >= MaxCandidateSkinned)
+		{
+			return;
+		}
+		if (!bSkipBoundsTest && !IsWorldBoxNearCursor(SkinnedComp->Bounds.GetBox()))
+		{
+			return;
+		}
+		FSnapSkinnedMeshCandidate& Added = CandidateSkinned.AddDefaulted_GetRef();
+		Added.SkinnedComp = SkinnedComp;
+		Added.bDirectHit = bDirectHit;
+		Added.DirectHitWorldPos = HitPos;
+	};
+
+	auto AddHitComponent = [&](const FHitResult& Hit, bool bMarkDirectHit)
+	{
+		UPrimitiveComponent* HitPrim = Hit.GetComponent();
+		if (!HitPrim)
+		{
+			return;
+		}
+		const bool bExemptSelected = !bIgnoreDraggedTargets && IsOwnedBySelection(HitPrim);
+		if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(HitPrim))
+		{
+			if (Hit.Item != INDEX_NONE)
+			{
+				FTransform InstXform;
+				if (ISM->GetInstanceTransform(Hit.Item, InstXform, /*bWorldSpace=*/true))
+				{
+					TryAddSMC(ISM, InstXform, Hit.Item, bMarkDirectHit, Hit.ImpactPoint, /*bSkipBoundsTest=*/true, bExemptSelected);
+					return;
+				}
+			}
+		}
+		if (const UStaticMeshComponent* HitSMC = Cast<UStaticMeshComponent>(HitPrim))
+		{
+			TryAddSMC(HitSMC, HitSMC->GetComponentTransform(), INDEX_NONE, bMarkDirectHit, Hit.ImpactPoint, /*bSkipBoundsTest=*/true, bExemptSelected);
+		}
+		else if (USkinnedMeshComponent* HitSkinned = Cast<USkinnedMeshComponent>(HitPrim))
+		{
+			TryAddSkinned(HitSkinned, bMarkDirectHit, Hit.ImpactPoint, /*bSkipBoundsTest=*/true, bExemptSelected);
+		}
+
+		// Also include immediately adjacent sibling StaticMeshComponents on the same Actor that pass 2D cursor bounds culling
+		if (const AActor* HitActor = Hit.GetActor())
+		{
+			if (!HitActor->IsHiddenEd() && (!bIgnoreDraggedTargets || !CachedIgnoredActors.Contains(const_cast<AActor*>(HitActor))))
+			{
+				TInlineComponentArray<UStaticMeshComponent*> SiblingSMCs(HitActor);
+				for (const UStaticMeshComponent* SMC : SiblingSMCs)
+				{
+					if (SMC != HitPrim && !SMC->IsA<UInstancedStaticMeshComponent>())
+					{
+						TryAddSMC(SMC, SMC->GetComponentTransform(), INDEX_NONE, /*bDirectHit=*/false, FVector::ZeroVector, /*bSkipBoundsTest=*/false, bExemptSelected);
+					}
+				}
 			}
 		}
 	};
 
 	if (bHasSurfaceHit)
 	{
-		if (const UStaticMeshComponent* HitSMC = Cast<UStaticMeshComponent>(SurfaceHit.GetComponent()))
+		AddHitComponent(SurfaceHit, /*bMarkDirectHit=*/true);
+	}
+	else if (World && (bWantVertex || bWantEdge || bWantEdgeCenter))
+	{
+		// Silhouette fringe assist: when center ray hits empty air, 4 tiny offset CPU rays catch nearby mesh corners within snap radius
+		const double FringePx = FMath::Max(4.0, SnapRadiusPx * 0.45);
+		const FVector2D FringeOffsets[4] =
 		{
-			if (HitSMC->GetStaticMesh())
+			FVector2D(FringePx, 0.0),
+			FVector2D(-FringePx, 0.0),
+			FVector2D(0.0, FringePx),
+			FVector2D(0.0, -FringePx)
+		};
+		for (int32 fi = 0; fi < 4; ++fi)
+		{
+			FVector OffsetOrigin, OffsetDir;
+			SceneView->DeprojectFVector2D(PixelPos + FringeOffsets[fi], OffsetOrigin, OffsetDir);
+			OffsetDir.Normalize();
+			FHitResult FringeHit;
+			if (TraceFirstValidSurface(OffsetOrigin, OffsetDir, FringeHit))
 			{
-				CandidateSMCs.AddUnique(HitSMC);
+				AddHitComponent(FringeHit, /*bMarkDirectHit=*/true);
 			}
 		}
-		AddActorSMCs(SurfaceHit.GetActor());
 	}
 
-	// When picking Base: always include the transforming selection's StaticMeshes so silhouette corners snap even slightly outside the mesh!
+	// When picking Base: always include the transforming selection's meshes (supports NoCollision selected meshes & silhouette corners!)
 	if (!bIgnoreDraggedTargets)
 	{
+		auto AddSelectedActorMeshes = [&](const AActor* Actor)
+		{
+			if (!Actor || Actor->IsHiddenEd())
+			{
+				return;
+			}
+			TInlineComponentArray<UStaticMeshComponent*> SMCs(Actor);
+			for (const UStaticMeshComponent* SMC : SMCs)
+			{
+				if (!SMC->IsA<UInstancedStaticMeshComponent>())
+				{
+					TryAddSMC(SMC, SMC->GetComponentTransform(), INDEX_NONE, /*bDirectHit=*/false, FVector::ZeroVector, /*bSkipBoundsTest=*/false, /*bAllowFilteredMaterial=*/true);
+				}
+			}
+			TInlineComponentArray<USkinnedMeshComponent*> SkinnedComps(Actor);
+			for (USkinnedMeshComponent* SkinnedComp : SkinnedComps)
+			{
+				TryAddSkinned(SkinnedComp, /*bDirectHit=*/false, FVector::ZeroVector, /*bSkipBoundsTest=*/false, /*bAllowFilteredMaterial=*/true);
+			}
+		};
+
 		for (const FActorSnapshot& Snap : ActorSnapshots)
 		{
-			AddActorSMCs(Snap.Actor.Get());
+			AddSelectedActorMeshes(Snap.Actor.Get());
 		}
 		for (const FComponentSnapshot& Snap : ComponentSnapshots)
 		{
 			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Snap.Component.Get()))
 			{
-				if (SMC->GetStaticMesh())
+				if (!SMC->IsA<UInstancedStaticMeshComponent>())
 				{
-					CandidateSMCs.AddUnique(SMC);
+					TryAddSMC(SMC, SMC->GetComponentTransform(), INDEX_NONE, /*bDirectHit=*/false, FVector::ZeroVector, /*bSkipBoundsTest=*/false, /*bAllowFilteredMaterial=*/true);
 				}
+			}
+			else if (USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(Snap.Component.Get()))
+			{
+				TryAddSkinned(SkinnedComp, /*bDirectHit=*/false, FVector::ZeroVector, /*bSkipBoundsTest=*/false, /*bAllowFilteredMaterial=*/true);
 			}
 		}
 	}
 
-	// Also check HitProxy under cursor (catches actors without visibility collision or near silhouettes)
-	if (HHitProxy* HitProxy = VC->Viewport->GetHitProxy(FMath::RoundToInt(PixelPos.X), FMath::RoundToInt(PixelPos.Y)))
-	{
-		if (HitProxy->IsA(HActor::StaticGetType()))
-		{
-			const HActor* ActorProxy = static_cast<const HActor*>(HitProxy);
-			AddActorSMCs(ActorProxy->Actor);
-		}
-	}
-
-	// 3. Evaluate Vertex / Edge Center / Edge across all candidate StaticMeshes
+	// 3. Evaluate Vertex / Edge Center / Edge across local neighborhoods of candidate StaticMeshes
 	bool bFoundVert = false;
 	double BestVertScore = SnapRadiusLocal;
 	FVector BestVertWorld = FVector::ZeroVector;
 
 	bool bFoundMid = false;
-	double BestMidScore = SnapRadiusLocal * 0.90;
+	const double MaxMidDist = SnapRadiusLocal * 0.90;
+	double BestMidScore = MaxMidDist;
 	FVector BestMidWorld = FVector::ZeroVector;
 
 	bool bFoundEdge = false;
-	double BestEdgeScore = FMath::Min(15.0, SnapRadiusLocal * 0.65);
+	const double MaxEdgeDist = FMath::Min(15.0, SnapRadiusLocal * 0.65);
+	double BestEdgeScore = MaxEdgeDist;
 	FVector BestEdgeWorld = FVector::ZeroVector;
+
+	const double MaxVertDistSq = SnapRadiusLocal * SnapRadiusLocal;
+	const double MaxMidDistSq = MaxMidDist * MaxMidDist;
+	const double MaxEdgeDistSq = MaxEdgeDist * MaxEdgeDist;
 
 	if (bWantVertex || bWantEdgeCenter || bWantEdge)
 	{
-		for (const UStaticMeshComponent* SMC : CandidateSMCs)
+		for (const FSnapStaticMeshCandidate& Cand : CandidateSMCs)
 		{
-			const FCachedMeshSnapGeometry* Geom = GetOrBuildMeshSnapGeometry(SMC->GetStaticMesh());
-			if (!Geom)
+			const FCachedMeshSnapGeometry* Geom = GetOrBuildMeshSnapGeometry(Cand.SMC->GetStaticMesh());
+			if (!Geom || Geom->UniqueVertices.IsEmpty())
 			{
 				continue;
 			}
 
-			const FTransform& CompToWorld = SMC->GetComponentTransform();
+			const FTransform& CompToWorld = Cand.WorldTransform;
 			const int32 NumVerts = Geom->UniqueVertices.Num();
+			const int32 NumEdges = Geom->SharpEdges.Num();
 
-			TArray<FVector> WorldVerts;
-			TArray<FVector2D> LocalVerts;
-			TArray<double> DepthVerts;
-			TArray<uint8> ValidVerts;
-			WorldVerts.SetNumUninitialized(NumVerts);
-			LocalVerts.SetNumUninitialized(NumVerts);
-			DepthVerts.SetNumUninitialized(NumVerts);
-			ValidVerts.SetNumZeroed(NumVerts);
-
-			for (int32 i = 0; i < NumVerts; ++i)
+			// Ensure reusable scratch arrays have sufficient capacity (zero per-probe allocation after warm-up)
+			if (ScratchWorldVerts.Num() < NumVerts)
 			{
-				const FVector W = CompToWorld.TransformPosition(FVector(Geom->UniqueVertices[i]));
-				WorldVerts[i] = W;
+				ScratchWorldVerts.SetNumUninitialized(NumVerts);
+				ScratchLocalVerts.SetNumUninitialized(NumVerts);
+				ScratchDepthVerts.SetNumUninitialized(NumVerts);
+				ScratchProjectedVertStamps.SetNumZeroed(NumVerts);
+			}
+
+			if (++ScratchProjectedStamp == 0)
+			{
+				FMemory::Memzero(ScratchProjectedVertStamps.GetData(), ScratchProjectedVertStamps.Num() * sizeof(uint32));
+				ScratchProjectedStamp = 1;
+			}
+			const uint32 CurProjStamp = ScratchProjectedStamp;
+
+			auto EnsureProjectedVertex = [&](int32 VertIdx) -> bool
+			{
+				if (ScratchProjectedVertStamps[VertIdx] == CurProjStamp)
+				{
+					return ScratchDepthVerts[VertIdx] != TNumericLimits<double>::Lowest();
+				}
+				ScratchProjectedVertStamps[VertIdx] = CurProjStamp;
+				const FVector W = CompToWorld.TransformPosition(FVector(Geom->UniqueVertices[VertIdx]));
+				ScratchWorldVerts[VertIdx] = W;
 				FVector2D L;
 				double D = 0.0;
 				if (ProjectLocal(W, L, D))
 				{
-					LocalVerts[i] = L;
-					DepthVerts[i] = D;
-					ValidVerts[i] = 1;
+					ScratchLocalVerts[VertIdx] = L;
+					ScratchDepthVerts[VertIdx] = D;
+					return true;
+				}
+				ScratchDepthVerts[VertIdx] = TNumericLimits<double>::Lowest();
+				return false;
+			};
 
-					if (bWantVertex)
+			ScratchCandidateVerts.Reset();
+			ScratchCandidateEdges.Reset();
+
+			if (!Geom->bHasSpatialGrid)
+			{
+				// Small mesh (<= 256 unique verts): evaluate directly without grid overhead
+				if (bWantVertex)
+				{
+					for (int32 vi = 0; vi < NumVerts; ++vi)
 					{
-						const double Dist2D = FVector2D::Distance(CursorLocal, L);
-						if (Dist2D < SnapRadiusLocal)
+						ScratchCandidateVerts.Add(vi);
+					}
+				}
+				if (bWantEdge || bWantEdgeCenter)
+				{
+					for (int32 ei = 0; ei < NumEdges; ++ei)
+					{
+						ScratchCandidateEdges.Add(ei);
+					}
+				}
+			}
+			else
+			{
+				// Medium/large mesh: gather only cells near direct hit sphere and/or local ray cone
+				if (ScratchVertStamps.Num() < NumVerts)
+				{
+					ScratchVertStamps.SetNumZeroed(NumVerts);
+				}
+				if (ScratchEdgeStamps.Num() < NumEdges)
+				{
+					ScratchEdgeStamps.SetNumZeroed(NumEdges);
+				}
+				if (++ScratchQueryStamp == 0)
+				{
+					FMemory::Memzero(ScratchVertStamps.GetData(), ScratchVertStamps.Num() * sizeof(uint32));
+					FMemory::Memzero(ScratchEdgeStamps.GetData(), ScratchEdgeStamps.Num() * sizeof(uint32));
+					ScratchQueryStamp = 1;
+				}
+				const uint32 CurStamp = ScratchQueryStamp;
+
+				const FVector Scale3D = CompToWorld.GetScale3D().GetAbs();
+				const double MinScale = FMath::Max(0.001, FMath::Min3(Scale3D.X, Scale3D.Y, Scale3D.Z));
+				const double InvMinScale = 1.0 / MinScale;
+
+				const FVector LocalRayOriginD = CompToWorld.InverseTransformPosition(RayOrigin);
+				const FVector LocalRayEndD = CompToWorld.InverseTransformPosition(RayOrigin + RayDir * 1000.0);
+				FVector LocalRayDirD = LocalRayEndD - LocalRayOriginD;
+				const double LocalUnitsPerWorld1000 = LocalRayDirD.Size();
+				const bool bValidLocalRay = LocalUnitsPerWorld1000 > KINDA_SMALL_NUMBER;
+				if (bValidLocalRay)
+				{
+					LocalRayDirD /= LocalUnitsPerWorld1000;
+				}
+				const double LocalScaleAlongRay = LocalUnitsPerWorld1000 * 0.001; // local units per 1 world unit along ray
+
+				const int32 DimX = Geom->GridDims.X;
+				const int32 DimY = Geom->GridDims.Y;
+				const int32 DimZ = Geom->GridDims.Z;
+				const FVector3f& BMin = Geom->LocalBounds.Min;
+				const FVector3f& InvCS = Geom->InvCellSize;
+
+				auto GatherCellRange = [&](const FVector3f& QueryMin, const FVector3f& QueryMax)
+				{
+					const int32 MinCX = FMath::Clamp(FMath::FloorToInt((QueryMin.X - BMin.X) * InvCS.X), 0, DimX - 1);
+					const int32 MinCY = FMath::Clamp(FMath::FloorToInt((QueryMin.Y - BMin.Y) * InvCS.Y), 0, DimY - 1);
+					const int32 MinCZ = FMath::Clamp(FMath::FloorToInt((QueryMin.Z - BMin.Z) * InvCS.Z), 0, DimZ - 1);
+					const int32 MaxCX = FMath::Clamp(FMath::FloorToInt((QueryMax.X - BMin.X) * InvCS.X), 0, DimX - 1);
+					const int32 MaxCY = FMath::Clamp(FMath::FloorToInt((QueryMax.Y - BMin.Y) * InvCS.Y), 0, DimY - 1);
+					const int32 MaxCZ = FMath::Clamp(FMath::FloorToInt((QueryMax.Z - BMin.Z) * InvCS.Z), 0, DimZ - 1);
+
+					for (int32 cz = MinCZ; cz <= MaxCZ; ++cz)
+					{
+						for (int32 cy = MinCY; cy <= MaxCY; ++cy)
 						{
-							// Slightly favor front-facing vertices over backside corners occluded behind the hit surface
-							const double OcclusionPenalty = (bHasSurfaceHit && D > SurfaceHitDepth + 15.0) ? 10.0 : 0.0;
-							const double Score = Dist2D + OcclusionPenalty;
-							if (Score < BestVertScore)
+							for (int32 cx = MinCX; cx <= MaxCX; ++cx)
 							{
-								BestVertScore = Score;
-								BestVertWorld = W;
-								bFoundVert = true;
+								const int32 Flat = (cz * DimY + cy) * DimX + cx;
+								if (bWantVertex)
+								{
+									const int32 VStart = Geom->VertCellOffsets[Flat];
+									const int32 VEnd = Geom->VertCellOffsets[Flat + 1];
+									for (int32 k = VStart; k < VEnd; ++k)
+									{
+										const int32 vi = Geom->VertCellIndices[k];
+										if (ScratchVertStamps[vi] != CurStamp)
+										{
+											ScratchVertStamps[vi] = CurStamp;
+											ScratchCandidateVerts.Add(vi);
+										}
+									}
+								}
+								if (bWantEdge || bWantEdgeCenter)
+								{
+									const int32 EStart = Geom->EdgeCellOffsets[Flat];
+									const int32 EEnd = Geom->EdgeCellOffsets[Flat + 1];
+									for (int32 k = EStart; k < EEnd; ++k)
+									{
+										const int32 ei = Geom->EdgeCellIndices[k];
+										if (ScratchEdgeStamps[ei] != CurStamp)
+										{
+											ScratchEdgeStamps[ei] = CurStamp;
+											ScratchCandidateEdges.Add(ei);
+										}
+									}
+								}
 							}
+						}
+					}
+				};
+
+				// Path A: Direct hit neighborhood sphere in local space (tiny, O(1) cells)
+				if (Cand.bDirectHit)
+				{
+					const double HitDistFromCam = FMath::Max(1.0, FVector::DotProduct(Cand.DirectHitWorldPos - ViewLoc, ViewForward));
+					const double WorldRadius = bPerspective ? (HitDistFromCam * PerspectiveConeTan) : OrthoWorldRadius;
+					const float LocalRadius = static_cast<float>(WorldRadius * InvMinScale);
+					const FVector3f HitLocal = FVector3f(CompToWorld.InverseTransformPosition(Cand.DirectHitWorldPos));
+					const FVector3f RVec(LocalRadius, LocalRadius, LocalRadius);
+					GatherCellRange(HitLocal - RVec, HitLocal + RVec);
+				}
+
+				// Path B: Ray-box slab walk (catches silhouette corners or near-front edges along cursor ray)
+				if (bValidLocalRay)
+				{
+					// Estimate conservative padding around LocalBounds for silhouette snapping
+					const FVector CenterWorld = CompToWorld.TransformPosition(FVector(Geom->LocalBounds.GetCenter()));
+					const double CenterDepth = FMath::Max(1.0, FVector::DotProduct(CenterWorld - ViewLoc, ViewForward));
+					const double PadWorld = bPerspective ? (CenterDepth * PerspectiveConeTan) : OrthoWorldRadius;
+					const float PadLocal = static_cast<float>(PadWorld * InvMinScale);
+
+					const FVector3f ExpandedMin = Geom->LocalBounds.Min - FVector3f(PadLocal);
+					const FVector3f ExpandedMax = Geom->LocalBounds.Max + FVector3f(PadLocal);
+					const FVector3f OrigF(LocalRayOriginD);
+					const FVector3f DirF(LocalRayDirD);
+
+					float TMin = 0.0f;
+					float TMax = 1e9f;
+					bool bIntersects = true;
+					for (int32 Axis = 0; Axis < 3; ++Axis)
+					{
+						const float O = OrigF[Axis];
+						const float D = DirF[Axis];
+						if (FMath::Abs(D) < 1e-6f)
+						{
+							if (O < ExpandedMin[Axis] || O > ExpandedMax[Axis])
+							{
+								bIntersects = false;
+								break;
+							}
+						}
+						else
+						{
+							float T1 = (ExpandedMin[Axis] - O) / D;
+							float T2 = (ExpandedMax[Axis] - O) / D;
+							if (T1 > T2)
+							{
+								Swap(T1, T2);
+							}
+							TMin = FMath::Max(TMin, T1);
+							TMax = FMath::Min(TMax, T2);
+							if (TMin > TMax)
+							{
+								bIntersects = false;
+								break;
+							}
+						}
+					}
+
+					if (bIntersects && TMax >= 0.0f)
+					{
+						// When directly hit, we only need to walk up to slightly past the hit point (foreground occlusion)
+						if (Cand.bDirectHit)
+						{
+							const FVector3f HitLocal = FVector3f(CompToWorld.InverseTransformPosition(Cand.DirectHitWorldPos));
+							const float HitT = FVector3f::DotProduct(HitLocal - OrigF, DirF);
+							TMax = FMath::Min(TMax, FMath::Max(TMin, HitT) + PadLocal * 0.5f);
+						}
+
+						const FVector3f BoundsSize = Geom->LocalBounds.GetSize();
+						const float StepSize = FMath::Max(
+							1.0f,
+							FMath::Min3(
+								BoundsSize.X / static_cast<float>(DimX),
+								BoundsSize.Y / static_cast<float>(DimY),
+								BoundsSize.Z / static_cast<float>(DimZ)) * 0.85f);
+						const float Span = FMath::Max(0.0f, TMax - TMin);
+						const int32 NumSteps = FMath::Clamp(FMath::CeilToInt(Span / StepSize) + 1, 1, 24);
+						const float InvScaleRay = static_cast<float>(LocalScaleAlongRay > KINDA_SMALL_NUMBER ? (1.0 / LocalScaleAlongRay) : 1.0);
+
+						for (int32 s = 0; s <= NumSteps; ++s)
+						{
+							const float Alpha = (NumSteps > 0) ? (static_cast<float>(s) / static_cast<float>(NumSteps)) : 0.0f;
+							const float T = FMath::Lerp(TMin, TMax, Alpha);
+							const FVector3f SamplePos = OrigF + DirF * T;
+							const double WorldDistAtT = FMath::Max(1.0, static_cast<double>(T) * InvScaleRay);
+							const double StepWorldRad = bPerspective ? (WorldDistAtT * PerspectiveConeTan) : OrthoWorldRadius;
+							const float StepLocalRad = static_cast<float>(StepWorldRad * InvMinScale);
+							const FVector3f RVec(StepLocalRad, StepLocalRad, StepLocalRad);
+							GatherCellRange(SamplePos - RVec, SamplePos + RVec);
+						}
+					}
+				}
+
+				// Always include long spanning edges (e.g. long architectural beams/walls)
+				if (bWantEdge || bWantEdgeCenter)
+				{
+					for (int32 ei : Geom->LargeEdges)
+					{
+						if (ScratchEdgeStamps[ei] != CurStamp)
+						{
+							ScratchEdgeStamps[ei] = CurStamp;
+							ScratchCandidateEdges.Add(ei);
 						}
 					}
 				}
 			}
 
+			// Evaluate local candidate vertices
+			if (bWantVertex)
+			{
+				for (int32 vi : ScratchCandidateVerts)
+				{
+					if (!EnsureProjectedVertex(vi))
+					{
+						continue;
+					}
+					const FVector2D& L = ScratchLocalVerts[vi];
+					const double DistSq = FVector2D::DistSquared(CursorLocal, L);
+					if (DistSq < MaxVertDistSq)
+					{
+						const double Dist2D = FMath::Sqrt(DistSq);
+						const double D = ScratchDepthVerts[vi];
+						const double OcclusionPenalty = (bHasSurfaceHit && D > SurfaceHitDepth + 15.0) ? 10.0 : 0.0;
+						const double Score = Dist2D + OcclusionPenalty;
+						if (Score < BestVertScore)
+						{
+							BestVertScore = Score;
+							BestVertWorld = ScratchWorldVerts[vi];
+							bFoundVert = true;
+						}
+					}
+				}
+			}
+
+			// Evaluate local candidate edges & edge midpoints
 			if (bWantEdgeCenter || bWantEdge)
 			{
-				for (const TPair<int32, int32>& Edge : Geom->SharpEdges)
+				for (int32 ei : ScratchCandidateEdges)
 				{
+					const TPair<int32, int32>& Edge = Geom->SharpEdges[ei];
 					const int32 A = Edge.Key;
 					const int32 B = Edge.Value;
-					if (!ValidVerts[A] || !ValidVerts[B])
+					if (!EnsureProjectedVertex(A) || !EnsureProjectedVertex(B))
 					{
 						continue;
 					}
 
-					const FVector& WA = WorldVerts[A];
-					const FVector& WB = WorldVerts[B];
-					const FVector2D& LA = LocalVerts[A];
-					const FVector2D& LB = LocalVerts[B];
+					const FVector2D& LA = ScratchLocalVerts[A];
+					const FVector2D& LB = ScratchLocalVerts[B];
+
+					// Fast 2D AABB reject before any midpoint projection or 3D edge math
+					const double EdgeMinX = FMath::Min(LA.X, LB.X) - SnapRadiusLocal;
+					const double EdgeMaxX = FMath::Max(LA.X, LB.X) + SnapRadiusLocal;
+					const double EdgeMinY = FMath::Min(LA.Y, LB.Y) - SnapRadiusLocal;
+					const double EdgeMaxY = FMath::Max(LA.Y, LB.Y) + SnapRadiusLocal;
+					if (CursorLocal.X < EdgeMinX || CursorLocal.X > EdgeMaxX ||
+					    CursorLocal.Y < EdgeMinY || CursorLocal.Y > EdgeMaxY)
+					{
+						continue;
+					}
+
+					const FVector& WA = ScratchWorldVerts[A];
+					const FVector& WB = ScratchWorldVerts[B];
 
 					if (bWantEdgeCenter)
 					{
+						// Perspective-accurate 3D midpoint projection (only reached for edges whose 2D box overlaps cursor!)
 						const FVector WMid = (WA + WB) * 0.5;
 						FVector2D LMid;
 						double DMid = 0.0;
 						if (ProjectLocal(WMid, LMid, DMid))
 						{
-							const double Dist2D = FVector2D::Distance(CursorLocal, LMid);
-							if (Dist2D < SnapRadiusLocal * 0.90)
+							const double DistSq = FVector2D::DistSquared(CursorLocal, LMid);
+							if (DistSq < MaxMidDistSq)
 							{
+								const double Dist2D = FMath::Sqrt(DistSq);
 								const double OcclusionPenalty = (bHasSurfaceHit && DMid > SurfaceHitDepth + 15.0) ? 10.0 : 0.0;
 								const double Score = Dist2D + OcclusionPenalty;
 								if (Score < BestMidScore)
@@ -1891,10 +2880,10 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 						}
 						const double T2D = FMath::Clamp(FVector2D::DotProduct(CursorLocal - LA, Seg) / LenSq, 0.0, 1.0);
 						const FVector2D Closest2D = LA + Seg * T2D;
-						const double Dist2D = FVector2D::Distance(CursorLocal, Closest2D);
-						if (Dist2D < FMath::Min(15.0, SnapRadiusLocal * 0.65))
+						const double DistSq = FVector2D::DistSquared(CursorLocal, Closest2D);
+						if (DistSq < MaxEdgeDistSq)
 						{
-							// Compute perspective-accurate 3D point along edge via ray-to-edge closest point
+							const double Dist2D = FMath::Sqrt(DistSq);
 							FVector WEdge = FMath::Lerp(WA, WB, T2D);
 							const FVector EdgeVec = WB - WA;
 							const double EdgeLen = EdgeVec.Size();
@@ -1924,30 +2913,58 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 		}
 	}
 
-	// 4. SkeletalMesh / BSP vertex fallback via UE 5.9 FSnappingUtils when StaticMesh vertex didn't hit
-	if (bWantVertex && !bFoundVert)
+	// 4. Local SkinnedMesh / SkeletalMesh vertex snapping (replaces scene-wide FSnappingUtils::SnapLocationToNearestVertex!)
+	if (bWantVertex && !CandidateSkinned.IsEmpty())
 	{
-		const FVector VertexSeed = bHasSurfaceHit ? SurfaceHit.ImpactPoint : PivotWorld;
-		FVector CandidateVertex = VertexSeed;
-		FVector DummyNormal = FVector::UpVector;
-		if (FSnappingUtils::SnapLocationToNearestVertex(
-			CandidateVertex,
-			PixelPos,
-			VC,
-			DummyNormal,
-			/*bDrawVertHelpers=*/false,
-			ActorsToIgnore))
+		for (const FSnapSkinnedMeshCandidate& Cand : CandidateSkinned)
 		{
-			FVector2D VertLocal;
-			double VertDepth = 0.0;
-			if (ProjectLocal(CandidateVertex, VertLocal, VertDepth))
+			const FCachedSkinnedSnapGeometry* SkinnedGeom = GetOrBuildSkinnedSnapGeometry(Cand.SkinnedComp);
+			if (!SkinnedGeom || SkinnedGeom->SkinnedPositions.IsEmpty())
 			{
-				const double Dist2D = FVector2D::Distance(CursorLocal, VertLocal);
-				if (Dist2D < BestVertScore)
+				continue;
+			}
+
+			const FTransform& CompToWorld = Cand.SkinnedComp->GetComponentTransform();
+			const FVector Scale3D = CompToWorld.GetScale3D().GetAbs();
+			const double InvMinScale = 1.0 / FMath::Max(0.001, FMath::Min3(Scale3D.X, Scale3D.Y, Scale3D.Z));
+
+			bool bUseLocalSphereReject = false;
+			FVector3f HitLocal = FVector3f::ZeroVector;
+			float LocalRadiusSq = 0.0f;
+			if (Cand.bDirectHit)
+			{
+				const double HitDistFromCam = FMath::Max(1.0, FVector::DotProduct(Cand.DirectHitWorldPos - ViewLoc, ViewForward));
+				const double WorldRadius = bPerspective ? (HitDistFromCam * PerspectiveConeTan * 1.25) : (OrthoWorldRadius * 1.25);
+				const float LocalRadius = static_cast<float>(WorldRadius * InvMinScale);
+				HitLocal = FVector3f(CompToWorld.InverseTransformPosition(Cand.DirectHitWorldPos));
+				LocalRadiusSq = LocalRadius * LocalRadius;
+				bUseLocalSphereReject = true;
+			}
+
+			for (const FVector3f& LocalPos : SkinnedGeom->SkinnedPositions)
+			{
+				if (bUseLocalSphereReject && FVector3f::DistSquared(LocalPos, HitLocal) > LocalRadiusSq)
 				{
-					BestVertScore = Dist2D;
-					BestVertWorld = CandidateVertex;
-					bFoundVert = true;
+					continue;
+				}
+				const FVector W = CompToWorld.TransformPosition(FVector(LocalPos));
+				FVector2D L;
+				double D = 0.0;
+				if (ProjectLocal(W, L, D))
+				{
+					const double DistSq = FVector2D::DistSquared(CursorLocal, L);
+					if (DistSq < MaxVertDistSq)
+					{
+						const double Dist2D = FMath::Sqrt(DistSq);
+						const double OcclusionPenalty = (bHasSurfaceHit && D > SurfaceHitDepth + 15.0) ? 10.0 : 0.0;
+						const double Score = Dist2D + OcclusionPenalty;
+						if (Score < BestVertScore)
+						{
+							BestVertScore = Score;
+							BestVertWorld = W;
+							bFoundVert = true;
+						}
+					}
 				}
 			}
 		}
@@ -1955,7 +2972,7 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 
 	// 5. Control Rig control centers (in Animation Mode)
 	bool bFoundCtrl = false;
-	double BestCtrlDist = SnapRadiusLocal;
+	double BestCtrlDistSq = MaxVertDistSq;
 	FVector BestCtrlWorld = FVector::ZeroVector;
 	if (bWantControl && TransformControlRigMode)
 	{
@@ -1982,7 +2999,7 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 				{
 					continue;
 				}
-				if (bIgnoreDraggedTargets && IgnoredControls.Contains(Ctrl->GetKey()))
+				if (bIgnoreDraggedTargets && CachedIgnoredControls.Contains(Ctrl->GetKey()))
 				{
 					continue;
 				}
@@ -1992,10 +3009,10 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 				double CtrlDepth = 0.0;
 				if (ProjectLocal(CtrlWorld, CtrlLocal, CtrlDepth))
 				{
-					const double Dist2D = FVector2D::Distance(CursorLocal, CtrlLocal);
-					if (Dist2D < BestCtrlDist)
+					const double DistSq = FVector2D::DistSquared(CursorLocal, CtrlLocal);
+					if (DistSq < BestCtrlDistSq)
 					{
-						BestCtrlDist = Dist2D;
+						BestCtrlDistSq = DistSq;
 						BestCtrlWorld = CtrlWorld;
 						bFoundCtrl = true;
 					}
@@ -2009,30 +3026,35 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 	{
 		OutWorldPos = BestVertWorld;
 		OutKind = EBlenderSnapKind::Vertex;
+		LogPerfIfEnabled();
 		return true;
 	}
 	if (bFoundMid)
 	{
 		OutWorldPos = BestMidWorld;
 		OutKind = EBlenderSnapKind::EdgeCenter;
+		LogPerfIfEnabled();
 		return true;
 	}
 	if (bFoundCtrl)
 	{
 		OutWorldPos = BestCtrlWorld;
 		OutKind = EBlenderSnapKind::Control;
+		LogPerfIfEnabled();
 		return true;
 	}
 	if (bFoundEdge)
 	{
 		OutWorldPos = BestEdgeWorld;
 		OutKind = EBlenderSnapKind::Edge;
+		LogPerfIfEnabled();
 		return true;
 	}
 	if (bWantFace && bHasSurfaceHit)
 	{
 		OutWorldPos = SurfaceHit.ImpactPoint;
 		OutKind = EBlenderSnapKind::Surface;
+		LogPerfIfEnabled();
 		return true;
 	}
 
@@ -2050,10 +3072,12 @@ bool FBlenderViewModeInputProcessor::ProbeSnapPoint(
 		{
 			OutWorldPos = PlaneHit;
 			OutKind = EBlenderSnapKind::Plane;
+			LogPerfIfEnabled();
 			return true;
 		}
 	}
 
+	LogPerfIfEnabled();
 	return false;
 }
 
@@ -2118,6 +3142,8 @@ void FBlenderViewModeInputProcessor::ConfirmPickSnapBase(const FVector2D& Cursor
 
 	bHasActiveSnapTarget = false;
 	ActiveSnapTargetKind = EBlenderSnapKind::None;
+	bPendingModalMoveUpdate = false;
+	ResetPreviewTransformCache();
 
 	ApplyModalTransformFromState(/*bFinalCommit=*/false);
 	RefreshOverlay();
@@ -2131,6 +3157,8 @@ void FBlenderViewModeInputProcessor::CancelPickSnapBase()
 	}
 
 	bPickingSnapBase = false;
+	bPendingModalMoveUpdate = false;
+	ResetPreviewTransformCache();
 	ApplyModalTransformFromState(/*bFinalCommit=*/false);
 	RefreshOverlay();
 }
@@ -2152,6 +3180,7 @@ void FBlenderViewModeInputProcessor::SwitchModalTransformMode(EBlenderTransformM
 	AccumulatedAngleRad = 0.0;
 	StartScaleDist = FMath::Max(25.0, StartVec.Size());
 	AccumulatedScaleDist = StartScaleDist;
+	ResetPreviewTransformCache();
 
 	ApplyModalTransformFromState(/*bFinalCommit=*/false);
 	RefreshOverlay();
@@ -2761,6 +3790,39 @@ void FBlenderViewModeInputProcessor::ApplyModalTransformFromState(bool bFinalCom
 			((AxisConstraint == EBlenderAxisConstraint::AxisZ) ? ScaleFactors.Z : ScaleFactors.X);
 	}
 
+	// Skip redundant SetActorTransform / PostEditMove / Invalidate during interactive preview when snapped delta is unchanged
+	if (!bFinalCommit && bHasLastAppliedPreview && LastAppliedPreviewMode == TransformMode &&
+		PivotWorld.Equals(LastAppliedPivotWorld, 1e-4))
+	{
+		bool bUnchanged = false;
+		if (TransformMode == EBlenderTransformMode::Translate)
+		{
+			bUnchanged = MoveDeltaWorld.Equals(LastAppliedMoveDelta, 1e-4);
+		}
+		else if (TransformMode == EBlenderTransformMode::Rotate)
+		{
+			bUnchanged = FMath::IsNearlyEqual(RotAngleDeg, LastAppliedRotAngleDeg, 1e-4) &&
+				RotAxisWorld.Equals(LastAppliedRotAxis, 1e-4);
+		}
+		else if (TransformMode == EBlenderTransformMode::Scale)
+		{
+			bUnchanged = ScaleFactors.Equals(LastAppliedScaleFactors, 1e-4);
+		}
+
+		if (bUnchanged)
+		{
+			return;
+		}
+	}
+
+	bHasLastAppliedPreview = !bFinalCommit;
+	LastAppliedPreviewMode = TransformMode;
+	LastAppliedMoveDelta = MoveDeltaWorld;
+	LastAppliedRotAxis = RotAxisWorld;
+	LastAppliedRotAngleDeg = RotAngleDeg;
+	LastAppliedScaleFactors = ScaleFactors;
+	LastAppliedPivotWorld = PivotWorld;
+
 	auto ComputeNewWorldTransform = [&](const FTransform& InitialWorld) -> FTransform
 	{
 		FTransform Result = InitialWorld;
@@ -2896,6 +3958,11 @@ void FBlenderViewModeInputProcessor::ConfirmModalTransform()
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
 	bCtrlHeldDuringTransform = false;
+	bPendingModalMoveUpdate = false;
+	ResetPreviewTransformCache();
+	CachedIgnoredActors.Reset();
+	CachedIgnoredControls.Reset();
+	SkinnedSnapCache.Reset();
 	ControlSnapshots.Reset();
 	ActorSnapshots.Reset();
 	ComponentSnapshots.Reset();
@@ -2989,6 +4056,11 @@ void FBlenderViewModeInputProcessor::CancelModalTransform()
 	bHasCustomSnapBase = false;
 	bHasActiveSnapTarget = false;
 	bCtrlHeldDuringTransform = false;
+	bPendingModalMoveUpdate = false;
+	ResetPreviewTransformCache();
+	CachedIgnoredActors.Reset();
+	CachedIgnoredControls.Reset();
+	SkinnedSnapCache.Reset();
 	ControlSnapshots.Reset();
 	ActorSnapshots.Reset();
 	ComponentSnapshots.Reset();
@@ -3601,6 +4673,7 @@ bool FBlenderViewModeInputProcessor::HandleMouseButtonDownEvent(FSlateApplicatio
 		const FKey Button = MouseEvent.GetEffectingButton();
 		if (bPickingSnapBase)
 		{
+			bPendingModalMoveUpdate = false;
 			if (Button == EKeys::LeftMouseButton)
 			{
 				ConfirmPickSnapBase(MouseEvent.GetScreenSpacePosition());
@@ -3613,6 +4686,8 @@ bool FBlenderViewModeInputProcessor::HandleMouseButtonDownEvent(FSlateApplicatio
 			}
 			return true;
 		}
+
+		FlushPendingModalMoveUpdate();
 
 		const UBlenderViewModeSettings* Settings = GetDefault<UBlenderViewModeSettings>();
 		const bool bAltLmbAxisPick = Settings && Settings->bEmulate3ButtonMouseWithAlt
@@ -3700,7 +4775,11 @@ bool FBlenderViewModeInputProcessor::HandleMouseMoveEvent(FSlateApplication& Sla
 
 	if (TransformMode != EBlenderTransformMode::None)
 	{
-		UpdateModalTransform(MouseEvent.GetScreenSpacePosition(), MouseEvent.IsShiftDown(), MouseEvent.IsControlDown());
+		// Coalesce high-polling-rate mouse moves to at most once per Tick (flushed immediately before clicks/key actions)
+		PendingModalCursorScreenPos = MouseEvent.GetScreenSpacePosition();
+		bPendingModalShiftHeld = MouseEvent.IsShiftDown();
+		bPendingModalCtrlHeld = MouseEvent.IsControlDown();
+		bPendingModalMoveUpdate = true;
 		return true;
 	}
 
@@ -3713,6 +4792,7 @@ bool FBlenderViewModeInputProcessor::HandleMouseButtonUpEvent(FSlateApplication&
 		BlenderViewModeInternal::GMmbAxisPickState.bDragging &&
 		MouseEvent.GetEffectingButton() == BlenderViewModeInternal::GMmbAxisPickState.TriggerButton)
 	{
+		FlushPendingModalMoveUpdate();
 		auto& Pick = BlenderViewModeInternal::GMmbAxisPickState;
 		const bool bHadConstraintBefore = Pick.bHadConstraintBefore;
 		const bool bDragged = Pick.bDragged;
@@ -3845,6 +4925,7 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 		// Sub-mode: Picking Snap Base / Temp Pivot (B key)
 		if (bPickingSnapBase)
 		{
+			bPendingModalMoveUpdate = false;
 			if (MatchesKey(CancelKey) || (Settings && MatchesKey(Settings->SnapBaseKey)))
 			{
 				CancelPickSnapBase();
@@ -3857,6 +4938,8 @@ bool FBlenderViewModeInputProcessor::HandleKeyDownEvent(FSlateApplication& Slate
 			}
 			return true;
 		}
+
+		FlushPendingModalMoveUpdate();
 
 		// Enter Snap Base / Temp Pivot picking (B key)
 		if (Settings && MatchesKey(Settings->SnapBaseKey) &&
@@ -4018,10 +5101,18 @@ bool FBlenderViewModeInputProcessor::HandleKeyUpEvent(FSlateApplication& SlateAp
 {
 	const FKey Key = InKeyEvent.GetKey();
 
-	// Releasing Ctrl during modal transform immediately updates target / angle / scale snap
+	// Releasing Ctrl or Shift during modal transform immediately flushes pending motion and updates snap state
+	if (TransformMode != EBlenderTransformMode::None && !bPickingSnapBase &&
+		(Key == EKeys::LeftShift || Key == EKeys::RightShift))
+	{
+		FlushPendingModalMoveUpdate();
+		return false;
+	}
+
 	if (TransformMode != EBlenderTransformMode::None && !bPickingSnapBase &&
 		(Key == EKeys::LeftControl || Key == EKeys::RightControl))
 	{
+		FlushPendingModalMoveUpdate();
 		bCtrlHeldDuringTransform = false;
 		if (IsMoveTargetSnapActive() && IsEditorViewportValid(TransformViewportClient))
 		{

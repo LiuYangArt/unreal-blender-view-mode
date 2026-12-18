@@ -170,6 +170,10 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
 	bool bSnapToControlRig = true;
 
+	/** Pass through and ignore Mesh Decals (Deferred Decal domain) and translucent/additive meshes during snapping (selected objects remain snappable to themselves when picking B snap base). */
+	UPROPERTY(EditAnywhere, Config, Category = "Transform|Snap")
+	bool bIgnoreTranslucentAndDecalsWhenSnapping = true;
+
 	/** Precision multiplier when holding Shift during modal transform. */
 	UPROPERTY(EditAnywhere, Config, Category = "Transform", meta = (ClampMin = "0.01", ClampMax = "0.5"))
 	float PrecisionMultiplier = 0.1f;

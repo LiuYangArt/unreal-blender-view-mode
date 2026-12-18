@@ -14,6 +14,7 @@ class SBlenderViewportOverlay;
 class SEditorViewport;
 class UControlRig;
 class USceneComponent;
+class USkinnedMeshComponent;
 class UStaticMesh;
 class FControlRigInteractionScope;
 
@@ -137,6 +138,9 @@ private:
 	void ClearAxisConstraint();
 	bool TryHandleNumericKey(const FKey& Key);
 	void UpdateModalTransform(const FVector2D& CursorScreenPos, bool bShiftHeld, bool bCtrlHeld);
+	void FlushPendingModalMoveUpdate();
+	void RebuildIgnoredTargetsCache();
+	void ResetPreviewTransformCache();
 	void ApplyModalTransformFromState(bool bFinalCommit);
 	void ConfirmModalTransform();
 	void CancelModalTransform();
@@ -231,6 +235,25 @@ private:
 	TArray<FComponentSnapshot> ComponentSnapshots;
 	TArray<TUniquePtr<FControlRigInteractionScope>> ControlRigScopes;
 
+	// Precomputed ignore sets for the duration of a modal transform (avoids per-probe hierarchy traversal)
+	TSet<TWeakObjectPtr<AActor>> CachedIgnoredActors;
+	TSet<FRigElementKey> CachedIgnoredControls;
+
+	// Frame-coalesced modal mouse move state (at most one snap probe + scene update per Tick)
+	bool bPendingModalMoveUpdate = false;
+	FVector2D PendingModalCursorScreenPos = FVector2D::ZeroVector;
+	bool bPendingModalShiftHeld = false;
+	bool bPendingModalCtrlHeld = false;
+
+	// Preview change detection (skips redundant SetActorTransform / PostEditMove / Invalidate when snap result is unchanged)
+	bool bHasLastAppliedPreview = false;
+	EBlenderTransformMode LastAppliedPreviewMode = EBlenderTransformMode::None;
+	FVector LastAppliedMoveDelta = FVector::ZeroVector;
+	FVector LastAppliedRotAxis = FVector::ZAxisVector;
+	double LastAppliedRotAngleDeg = 0.0;
+	FVector LastAppliedScaleFactors = FVector::OneVector;
+	FVector LastAppliedPivotWorld = FVector::ZeroVector;
+
 	// Viewport Overlay
 	TWeakPtr<SEditorViewport> OverlayHostViewport;
 	TSharedPtr<SBlenderViewportOverlay> OverlayWidget;
@@ -239,14 +262,54 @@ private:
 	{
 		TArray<FVector3f> UniqueVertices;
 		TArray<TPair<int32, int32>> SharpEdges;
+		FBox3f LocalBounds = FBox3f(ForceInit);
+
+		// Compact CSR 3D uniform spatial grid (built for medium/large meshes)
+		bool bHasSpatialGrid = false;
+		FIntVector GridDims = FIntVector(1, 1, 1);
+		FVector3f InvCellSize = FVector3f::OneVector;
+		TArray<int32> VertCellOffsets;
+		TArray<int32> VertCellIndices;
+		TArray<int32> EdgeCellOffsets;
+		TArray<int32> EdgeCellIndices;
+		TArray<int32> LargeEdges;
+
+		mutable uint64 LastUsedStamp = 0;
+	};
+
+	struct FCachedSkinnedSnapGeometry
+	{
+		TArray<FVector3f> SkinnedPositions;
+		FBox3f LocalBounds = FBox3f(ForceInit);
+		int32 ChosenLOD = 0;
+		uint64 CachedFrameNumber = MAX_uint64;
+		mutable uint64 LastUsedStamp = 0;
 	};
 
 	const FCachedMeshSnapGeometry* GetOrBuildMeshSnapGeometry(UStaticMesh* StaticMesh) const;
+	const FCachedSkinnedSnapGeometry* GetOrBuildSkinnedSnapGeometry(USkinnedMeshComponent* SkinnedComp) const;
 
 	// Tracked hidden gizmos (for clean restore on toggle-off / shutdown)
 	TSet<FEditorViewportClient*> HiddenGizmoViewports;
 	TSet<FEditorModeTools*> HiddenGizmoModeTools;
 
-	// Lightweight per-mesh geometry cache for instant Vertex / Edge / Edge Center snapping
+	// LRU per-mesh geometry cache for instant local Vertex / Edge / Edge Center snapping
 	mutable TMap<TWeakObjectPtr<UStaticMesh>, FCachedMeshSnapGeometry> MeshSnapCache;
+	mutable uint64 MeshSnapCacheUseCounter = 0;
+
+	// Lightweight per-component skinned vertex cache (replaces slow scene-wide FSnappingUtils fallback)
+	mutable TMap<TWeakObjectPtr<USkinnedMeshComponent>, FCachedSkinnedSnapGeometry> SkinnedSnapCache;
+	mutable uint64 SkinnedSnapCacheUseCounter = 0;
+
+	// Reusable scratch buffers for zero-allocation ProbeSnapPoint queries
+	mutable TArray<int32> ScratchCandidateVerts;
+	mutable TArray<int32> ScratchCandidateEdges;
+	mutable TArray<uint32> ScratchVertStamps;
+	mutable TArray<uint32> ScratchEdgeStamps;
+	mutable uint32 ScratchQueryStamp = 0;
+	mutable TArray<FVector> ScratchWorldVerts;
+	mutable TArray<FVector2D> ScratchLocalVerts;
+	mutable TArray<double> ScratchDepthVerts;
+	mutable TArray<uint32> ScratchProjectedVertStamps;
+	mutable uint32 ScratchProjectedStamp = 0;
 };
